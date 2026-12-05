@@ -4,7 +4,9 @@ from contextlib import redirect_stdout
 from datetime import datetime
 import io
 import json
+import os
 from pathlib import Path
+import queue
 import sys
 import tempfile
 import time
@@ -26,7 +28,13 @@ from ssh_updater.infrastructure.db_store import DatabaseStore  # noqa: E402
 from ssh_updater.infrastructure.ssh_runner import SshAliasRunner  # noqa: E402
 from ssh_updater.infrastructure.update_checker import ReleaseInfo  # noqa: E402
 from ssh_updater.ui.app import _format_fleet_preview, create_app  # noqa: E402
-from ssh_updater.ui.update_controller import UPDATE_POLL_INTERVAL_MS  # noqa: E402
+from ssh_updater.ui.update_controller import UPDATE_POLL_INTERVAL_MS, UpdateController  # noqa: E402
+
+_HEADLESS_LINUX = (
+    sys.platform.startswith("linux")
+    and not os.environ.get("DISPLAY")
+    and not os.environ.get("WAYLAND_DISPLAY")
+)
 
 
 def setUpModule() -> None:
@@ -193,6 +201,7 @@ class TestDesktopUI(unittest.TestCase):
         )
         self.assertEqual(_format_fleet_preview("", "Connection timed out"), "Connection timed out")
 
+    @unittest.skipIf(_HEADLESS_LINUX, "Requires X11/Wayland DISPLAY on Linux")
     def test_create_app_no_autostart_and_hidden_update_bar(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "ui.db"
@@ -216,6 +225,7 @@ class TestDesktopUI(unittest.TestCase):
             finally:
                 root._app._on_close()
 
+    @unittest.skipIf(_HEADLESS_LINUX, "Requires X11/Wayland DISPLAY on Linux")
     def test_live_update_controller_bar_and_polling(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with patch("ssh_updater.ui.update_controller.check_latest_release_info", return_value=None):
@@ -263,6 +273,87 @@ class TestDesktopUI(unittest.TestCase):
                 finally:
                     app._on_close()
                     self.assertIsNone(ctrl._after_id)
+
+    def test_update_controller_state_transitions_headless(self) -> None:
+        class _FakeWidget:
+            def __init__(self) -> None:
+                self.text = ""
+                self.mapped = False
+                self.bindings: dict[str, object] = {}
+
+            def configure(self, **kw) -> None:
+                if "text" in kw:
+                    self.text = kw["text"]
+
+            def bind(self, event, fn) -> None:
+                self.bindings[event] = fn
+
+            def pack(self, **_kw) -> None:
+                self.mapped = True
+
+            def grid(self, **_kw) -> None:
+                self.mapped = True
+
+            def grid_remove(self) -> None:
+                self.mapped = False
+
+            def winfo_ismapped(self) -> bool:
+                return self.mapped
+
+        class _FakeRoot:
+            def __init__(self) -> None:
+                self.scheduled: list[tuple[int, object]] = []
+                self.cancelled: list[str] = []
+
+            def after(self, ms: int, fn) -> str:
+                self.scheduled.append((ms, fn))
+                return f"after-{len(self.scheduled)}"
+
+            def after_cancel(self, token: str) -> None:
+                self.cancelled.append(token)
+
+        fake_root = _FakeRoot()
+        badge = _FakeWidget()
+        bar = _FakeWidget()
+        bar_lbl = _FakeWidget()
+        ui_q: queue.Queue = queue.Queue()
+        ctrl = UpdateController(
+            root=fake_root,  # type: ignore[arg-type]
+            ui_queue=ui_q,
+            lbl_update_badge=badge,  # type: ignore[arg-type]
+            set_banner=lambda *_a: None,
+            on_close_app=lambda: None,
+            check_updates=True,
+            app_version="3.0.1",
+        )
+        ctrl.update_bar = bar  # type: ignore[assignment]
+        ctrl.lbl_update_bar = bar_lbl  # type: ignore[assignment]
+
+        with patch("ssh_updater.ui.update_controller.check_latest_release_info", return_value=None):
+            ctrl.start()
+            self.assertEqual(len(fake_root.scheduled), 1)
+            self.assertEqual(fake_root.scheduled[0][0], UPDATE_POLL_INTERVAL_MS)
+
+        r1 = ReleaseInfo(tag="v3.1.0", html_url="https://github.com/el7ossiney/SSH-Server-Updater/releases/tag/v3.1.0")
+        ctrl.handle_update_available(r1)
+        self.assertTrue(bar.mapped)
+        self.assertTrue(badge.mapped)
+        self.assertEqual(badge.text, "Update v3.1.0")
+        self.assertIn("v3.1.0", bar_lbl.text)
+
+        ctrl.dismiss_bar()
+        self.assertFalse(bar.mapped)
+        ctrl.handle_update_available(r1)
+        self.assertFalse(bar.mapped)
+
+        r2 = ReleaseInfo(tag="v3.2.0", html_url="https://github.com/el7ossiney/SSH-Server-Updater/releases/tag/v3.2.0")
+        ctrl.handle_update_available(r2)
+        self.assertTrue(bar.mapped)
+        self.assertIn("v3.2.0", bar_lbl.text)
+
+        ctrl.stop()
+        self.assertIsNone(ctrl._after_id)
+        self.assertIn("after-1", fake_root.cancelled)
 
 
 if __name__ == "__main__":
