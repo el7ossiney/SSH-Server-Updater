@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import sys
 
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.0.1"
 
 
 def resolve_app_dir() -> Path:

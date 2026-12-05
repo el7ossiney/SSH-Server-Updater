@@ -4,7 +4,7 @@
 
 A modern, cross-platform desktop & CLI updater (Tkinter + SQLite + OpenSSH) for managing updates, security patches, health checks, and reboot detection across multiple Linux servers using your existing `~/.ssh/config` aliases.
 
-## Features (v3.0.0)
+## Features (v3.0.1)
 
 - **Fleet Console & Saved Snippets**: Run ad-hoc commands (with optional `sudo`) across groups or multi-selected servers in parallel, manage reusable command snippets in SQLite, and export results.
 - **Health & Inventory View**: Collect OS, kernel, uptime, `/` disk usage, RAM %, and load average in parallel across your fleet with warning/critical thresholds and CSV export.
