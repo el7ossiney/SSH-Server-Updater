@@ -1,11 +1,12 @@
 """Modern modal dialogs for adding/editing servers and importing ~/.ssh/config."""
 
+from pathlib import Path
 import tkinter as tk
-from tkinter import messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from ssh_updater.infrastructure.db_store import DatabaseStore
 from ssh_updater.domain.distros import get_distro, get_distro_by_label, list_distro_labels
 from ssh_updater.domain.models import ServerTarget
+from ssh_updater.infrastructure.db_store import DatabaseStore
 from ssh_updater.infrastructure.notifier import (
     WEBHOOK_TYPES,
     NotificationConfig,
@@ -13,6 +14,13 @@ from ssh_updater.infrastructure.notifier import (
     save_notification_config,
     send_desktop_notification,
     send_webhook,
+)
+from ssh_updater.infrastructure.profile_io import export_profile, import_profile
+from ssh_updater.infrastructure.scheduler import (
+    ScheduleSpec,
+    install_schedule,
+    query_schedule,
+    remove_schedule,
 )
 from ssh_updater.infrastructure.ssh_config_parser import SshConfigHost
 from ssh_updater.ui.theme import (
@@ -46,7 +54,7 @@ class ServerDialog(tk.Toplevel):
     ) -> None:
         super().__init__(parent)
         self.existing = existing
-        self.result: tuple[str, str | None, bool, str, str, str, bool, bool, str] | None = None
+        self.result: tuple[str, str | None, bool, str, str, str, bool, bool, str, str] | None = None
 
         self.title("Edit Server" if existing else "Add Server")
         self.configure(bg=BG_SURFACE)
@@ -70,6 +78,7 @@ class ServerDialog(tk.Toplevel):
         self.var_clear_pw = tk.BooleanVar(value=False)
         self.var_autoremove = tk.BooleanVar(value=existing.autoremove if existing else False)
         self.var_security_only = tk.BooleanVar(value=existing.security_only if existing else False)
+        self.var_pre_update_cmd = tk.StringVar(value=existing.pre_update_cmd if existing else "")
         self.var_health_cmd = tk.StringVar(value=existing.health_check_cmd if existing else "")
         self.var_enabled = tk.BooleanVar(value=existing.enabled if existing else True)
         self.var_notes = tk.StringVar(value=existing.notes if existing else "")
@@ -194,6 +203,20 @@ class ServerDialog(tk.Toplevel):
 
         tk.Label(
             body,
+            text="Pre-Update Hook (optional, e.g. backup or maintenance mode)",
+            bg=BG_SURFACE,
+            fg=FG_MUTED,
+            font=FONT_SMALL,
+            anchor="w",
+        ).grid(row=next_row, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        next_row += 1
+
+        self.entry_pre_update = make_entry(body, self.var_pre_update_cmd, width=38)
+        self.entry_pre_update.grid(row=next_row, column=0, columnspan=2, sticky="ew", ipady=4, pady=(0, 10))
+        next_row += 1
+
+        tk.Label(
+            body,
             text="Post-Update Health Check (optional, e.g. systemctl is-active nginx)",
             bg=BG_SURFACE,
             fg=FG_MUTED,
@@ -289,6 +312,7 @@ class ServerDialog(tk.Toplevel):
             bool(self.var_autoremove.get()),
             bool(self.var_security_only.get()),
             self.var_health_cmd.get().strip(),
+            self.var_pre_update_cmd.get().strip(),
         )
         self.destroy()
 
@@ -648,6 +672,7 @@ class SettingsDialog(tk.Toplevel):
         super().__init__(parent)
         self.db = db
         self.saved = False
+        self.profile_imported = False
 
         cfg = load_notification_config(db)
         self.var_desktop = tk.BooleanVar(value=cfg.desktop_enabled)
@@ -766,7 +791,7 @@ class SettingsDialog(tk.Toplevel):
         self.entry_chat.grid(row=8, column=0, columnspan=2, sticky="ew", ipady=4, pady=(0, 16))
 
         btn_bar = tk.Frame(body, bg=BG_SURFACE)
-        btn_bar.grid(row=9, column=0, columnspan=2, sticky="ew")
+        btn_bar.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(0, 14))
 
         make_button(btn_bar, "Send Test", self._on_test, variant="secondary", padx=12, pady=6).pack(
             side="left"
@@ -777,6 +802,35 @@ class SettingsDialog(tk.Toplevel):
         make_button(btn_bar, "Cancel", self.destroy, variant="secondary", padx=14, pady=6).pack(
             side="right", padx=(0, 8)
         )
+
+        tk.Frame(body, bg=BORDER, height=1).grid(row=10, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        tk.Label(
+            body,
+            text="Profile Backup & Restore (No Passwords)",
+            bg=BG_SURFACE,
+            fg=FG_PRIMARY,
+            font=FONT_SECTION,
+            anchor="w",
+        ).grid(row=11, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+
+        backup_bar = tk.Frame(body, bg=BG_SURFACE)
+        backup_bar.grid(row=12, column=0, columnspan=2, sticky="ew")
+        make_button(
+            backup_bar,
+            "Export Profile (JSON)",
+            self._on_export_profile,
+            variant="secondary",
+            padx=12,
+            pady=6,
+        ).pack(side="left", padx=(0, 8))
+        make_button(
+            backup_bar,
+            "Import Profile (JSON)",
+            self._on_import_profile,
+            variant="secondary",
+            padx=12,
+            pady=6,
+        ).pack(side="left")
 
     def _sync_fields(self) -> None:
         wtype = self.var_webhook_type.get().strip().lower()
@@ -814,3 +868,246 @@ class SettingsDialog(tk.Toplevel):
         save_notification_config(self.db, self._current_config())
         self.saved = True
         self.destroy()
+
+    def _on_export_profile(self) -> None:
+        file_path = filedialog.asksaveasfilename(
+            parent=self,
+            title="Export Profile JSON (No Passwords)",
+            defaultextension=".json",
+            initialfile="ssh-updater-profile.json",
+            filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
+        )
+        if not file_path:
+            return
+        try:
+            count = export_profile(self.db, Path(file_path))
+            messagebox.showinfo(
+                "Profile Exported",
+                f"Exported {count} server(s) to:\n{file_path}\n\nNote: Passwords and webhook tokens are excluded.",
+                parent=self,
+            )
+        except Exception as exc:
+            messagebox.showerror("Export Failed", str(exc), parent=self)
+
+    def _on_import_profile(self) -> None:
+        file_path = filedialog.askopenfilename(
+            parent=self,
+            title="Import Profile JSON",
+            filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
+        )
+        if not file_path:
+            return
+        overwrite = messagebox.askyesno(
+            "Overwrite Existing Servers?",
+            "Update non-password settings on aliases that already exist?\n\n"
+            "Click 'Yes' to update existing aliases (existing passwords stay intact).\n"
+            "Click 'No' to only add new aliases.",
+            parent=self,
+        )
+        try:
+            added, updated = import_profile(self.db, Path(file_path), overwrite_existing=overwrite)
+            self.profile_imported = True
+            messagebox.showinfo(
+                "Profile Imported",
+                f"Import complete: {added} added, {updated} updated.",
+                parent=self,
+            )
+        except Exception as exc:
+            messagebox.showerror("Import Failed", str(exc), parent=self)
+
+
+class ScheduleDialog(tk.Toplevel):
+    """Modal dialog for managing OS Task Scheduler / cron headless schedules."""
+
+    def __init__(self, parent: tk.Tk, db: DatabaseStore, groups: list[str]) -> None:
+        super().__init__(parent)
+        self.db = db
+        self._groups = ["All Groups", *[g for g in groups if g]]
+
+        self.var_cadence = tk.StringVar(value=db.get_setting("sched_cadence", "daily") or "daily")
+        self.var_time = tk.StringVar(value=db.get_setting("sched_time", "03:00") or "03:00")
+        self.var_weekday = tk.StringVar(value=db.get_setting("sched_weekday", "SUN") or "SUN")
+        self.var_group = tk.StringVar(value=db.get_setting("sched_group", "All Groups") or "All Groups")
+        self.var_check_only = tk.BooleanVar(value=db.get_setting("sched_check_only", "1") == "1")
+        self.var_security_only = tk.BooleanVar(value=db.get_setting("sched_security_only", "0") == "1")
+        self.var_canary = tk.BooleanVar(value=db.get_setting("sched_canary", "0") == "1")
+        self.var_stop_on_error = tk.BooleanVar(value=db.get_setting("sched_stop_on_error", "0") == "1")
+        self.var_notify = tk.BooleanVar(value=db.get_setting("sched_notify", "1") == "1")
+        self.var_status = tk.StringVar(value="Checking schedule status...")
+
+        self.title("Scheduled Automation")
+        self.configure(bg=BG_SURFACE)
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        self._build_dialog()
+        self._refresh_status()
+        self._sync_fields()
+        apply_dark_titlebar(self)
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+        self.update_idletasks()
+        px = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
+        py = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_height()) // 2
+        self.geometry(f"+{max(0, px)}+{max(0, py)}")
+
+    def _build_dialog(self) -> None:
+        body = tk.Frame(self, bg=BG_SURFACE, padx=22, pady=18)
+        body.pack(fill="both", expand=True)
+        body.grid_columnconfigure(0, weight=1)
+        body.grid_columnconfigure(1, weight=1)
+
+        tk.Label(
+            body,
+            text="OS Task Scheduler / Cron Setup",
+            bg=BG_SURFACE,
+            fg=FG_PRIMARY,
+            font=FONT_SECTION,
+            anchor="w",
+        ).grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+
+        tk.Label(
+            body,
+            textvariable=self.var_status,
+            bg=BG_CANVAS,
+            fg=FG_MUTED,
+            font=FONT_SMALL,
+            anchor="w",
+            padx=10,
+            pady=6,
+        ).grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+
+        tk.Label(body, text="Frequency", bg=BG_SURFACE, fg=FG_MUTED, font=FONT_SMALL, anchor="w").grid(
+            row=2, column=0, sticky="ew", padx=(0, 8), pady=(0, 4)
+        )
+        tk.Label(body, text="Time (HH:MM 24h)", bg=BG_SURFACE, fg=FG_MUTED, font=FONT_SMALL, anchor="w").grid(
+            row=2, column=1, sticky="ew", pady=(0, 4)
+        )
+
+        self.combo_cadence = ttk.Combobox(
+            body,
+            textvariable=self.var_cadence,
+            values=("daily", "weekly", "hourly"),
+            state="readonly",
+            style="Modern.TCombobox",
+            width=16,
+        )
+        self.combo_cadence.grid(row=3, column=0, sticky="ew", padx=(0, 8), pady=(0, 10))
+        self.combo_cadence.bind("<<ComboboxSelected>>", lambda _e: self._sync_fields())
+
+        self.entry_time = make_entry(body, self.var_time, width=16)
+        self.entry_time.grid(row=3, column=1, sticky="ew", ipady=4, pady=(0, 10))
+
+        tk.Label(body, text="Weekday (weekly only)", bg=BG_SURFACE, fg=FG_MUTED, font=FONT_SMALL, anchor="w").grid(
+            row=4, column=0, sticky="ew", padx=(0, 8), pady=(0, 4)
+        )
+        tk.Label(body, text="Target Group", bg=BG_SURFACE, fg=FG_MUTED, font=FONT_SMALL, anchor="w").grid(
+            row=4, column=1, sticky="ew", pady=(0, 4)
+        )
+
+        self.combo_weekday = ttk.Combobox(
+            body,
+            textvariable=self.var_weekday,
+            values=("SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"),
+            state="readonly",
+            style="Modern.TCombobox",
+            width=16,
+        )
+        self.combo_weekday.grid(row=5, column=0, sticky="ew", padx=(0, 8), pady=(0, 12))
+
+        self.combo_group = ttk.Combobox(
+            body,
+            textvariable=self.var_group,
+            values=self._groups,
+            state="readonly",
+            style="Modern.TCombobox",
+            width=18,
+        )
+        self.combo_group.grid(row=5, column=1, sticky="ew", pady=(0, 12))
+
+        checks = [
+            ("Check only (dry-run, do not install)", self.var_check_only),
+            ("Security updates only", self.var_security_only),
+            ("Canary first server (halt batch if first fails)", self.var_canary),
+            ("Stop on first error", self.var_stop_on_error),
+            ("Send configured desktop/webhook notifications", self.var_notify),
+        ]
+        next_row = 6
+        for text, var in checks:
+            tk.Checkbutton(
+                body,
+                text=text,
+                variable=var,
+                bg=BG_SURFACE,
+                fg=FG_PRIMARY,
+                selectcolor=BG_CANVAS,
+                activebackground=BG_SURFACE,
+                activeforeground=FG_PRIMARY,
+                font=FONT_UI,
+            ).grid(row=next_row, column=0, columnspan=2, sticky="w", pady=(0, 4))
+            next_row += 1
+
+        btn_bar = tk.Frame(body, bg=BG_SURFACE)
+        btn_bar.grid(row=next_row, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+
+        make_button(btn_bar, "Remove Schedule", self._on_remove, variant="danger", padx=12, pady=6).pack(
+            side="left"
+        )
+        make_button(btn_bar, "Save Schedule", self._on_save, variant="primary", padx=14, pady=6).pack(
+            side="right"
+        )
+        make_button(btn_bar, "Close", self.destroy, variant="secondary", padx=12, pady=6).pack(
+            side="right", padx=(0, 8)
+        )
+
+    def _sync_fields(self) -> None:
+        cadence = self.var_cadence.get().strip().lower()
+        self.combo_weekday.configure(state="readonly" if cadence == "weekly" else "disabled")
+        self.entry_time.configure(state="disabled" if cadence == "hourly" else "normal")
+
+    def _refresh_status(self) -> None:
+        _active, msg = query_schedule()
+        self.var_status.set(msg)
+
+    def _on_save(self) -> None:
+        group_val = self.var_group.get().strip()
+        spec = ScheduleSpec(
+            cadence=self.var_cadence.get().strip().lower(),
+            time_hhmm=self.var_time.get().strip(),
+            weekday=self.var_weekday.get().strip().upper(),
+            group="" if group_val == "All Groups" else group_val,
+            check_only=bool(self.var_check_only.get()),
+            security_only=bool(self.var_security_only.get()),
+            canary=bool(self.var_canary.get()),
+            stop_on_error=bool(self.var_stop_on_error.get()),
+            notify=bool(self.var_notify.get()),
+        )
+        try:
+            ok, msg = install_schedule(spec)
+        except ValueError as exc:
+            messagebox.showerror("Invalid Schedule", str(exc), parent=self)
+            return
+
+        if ok:
+            self.db.set_setting("sched_cadence", spec.cadence)
+            self.db.set_setting("sched_time", spec.time_hhmm)
+            self.db.set_setting("sched_weekday", spec.weekday)
+            self.db.set_setting("sched_group", group_val or "All Groups")
+            self.db.set_setting("sched_check_only", "1" if spec.check_only else "0")
+            self.db.set_setting("sched_security_only", "1" if spec.security_only else "0")
+            self.db.set_setting("sched_canary", "1" if spec.canary else "0")
+            self.db.set_setting("sched_stop_on_error", "1" if spec.stop_on_error else "0")
+            self.db.set_setting("sched_notify", "1" if spec.notify else "0")
+            self._refresh_status()
+            messagebox.showinfo("Schedule Saved", msg, parent=self)
+        else:
+            messagebox.showerror("Scheduler Error", msg, parent=self)
+
+    def _on_remove(self) -> None:
+        ok, msg = remove_schedule()
+        self._refresh_status()
+        if ok:
+            messagebox.showinfo("Schedule Removed", msg, parent=self)
+        else:
+            messagebox.showerror("Scheduler Notice", msg, parent=self)

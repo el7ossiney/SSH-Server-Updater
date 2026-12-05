@@ -11,16 +11,22 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 import webbrowser
 
 from ssh_updater import APP_VERSION, resolve_app_dir, resolve_data_dir, resource_path
-from ssh_updater.application.batch_runner import run_batch
+from ssh_updater.application.batch_runner import run_batch, run_rolling_reboot
 from ssh_updater.application.cli import run_cli
-from ssh_updater.infrastructure.db_store import DatabaseStore
-from ssh_updater.ui.dialogs import ImportSshConfigDialog, ManageGroupsDialog, ServerDialog, SettingsDialog
 from ssh_updater.domain.distros import get_distro
 from ssh_updater.domain.models import RunLogEntry, ServerRunResult, ServerTarget
+from ssh_updater.infrastructure.db_store import DatabaseStore
 from ssh_updater.infrastructure.notifier import load_notification_config, notify_batch_summary
 from ssh_updater.infrastructure.ssh_config_parser import parse_ssh_config_hosts
 from ssh_updater.infrastructure.ssh_runner import SshAliasRunner, scrub_secret
 from ssh_updater.infrastructure.update_checker import check_latest_release
+from ssh_updater.ui.dialogs import (
+    ImportSshConfigDialog,
+    ManageGroupsDialog,
+    ScheduleDialog,
+    ServerDialog,
+    SettingsDialog,
+)
 from ssh_updater.ui.theme import (
     ACCENT,
     ACCENT_ERROR,
@@ -102,6 +108,8 @@ class SshUpdaterApp:
         self.var_group_filter = tk.StringVar(value="All Groups")
         self.var_history_filter = tk.StringVar(value="All")
         self.var_parallel = tk.StringVar(value="3")
+        self.var_canary = tk.BooleanVar(value=False)
+        self.var_stop_on_error = tk.BooleanVar(value=False)
 
         self.kpi_vars = {
             "total": tk.StringVar(value="0"),
@@ -168,7 +176,7 @@ class SshUpdaterApp:
             highlightbackground=BORDER,
         )
         rail.grid(row=0, column=0, sticky="nsew")
-        rail.grid_rowconfigure(5, weight=1)
+        rail.grid_rowconfigure(6, weight=1)
         rail.grid_columnconfigure(0, weight=1)
 
         # Brand Header
@@ -239,6 +247,17 @@ class SshUpdaterApp:
         )
         self.btn_nav_hist.grid(row=3, column=0, sticky="ew", pady=(0, 6))
 
+        self.btn_nav_schedule = make_button(
+            rail,
+            "  Schedule",
+            self._on_open_schedule,
+            variant="nav",
+            padx=10,
+            pady=9,
+            anchor="w",
+        )
+        self.btn_nav_schedule.grid(row=4, column=0, sticky="ew", pady=(0, 6))
+
         self.btn_nav_settings = make_button(
             rail,
             "  Settings",
@@ -248,7 +267,7 @@ class SshUpdaterApp:
             pady=9,
             anchor="w",
         )
-        self.btn_nav_settings.grid(row=4, column=0, sticky="ew")
+        self.btn_nav_settings.grid(row=5, column=0, sticky="ew")
 
         # Bottom Settings Card
         footer = tk.Frame(
@@ -259,7 +278,7 @@ class SshUpdaterApp:
             highlightthickness=1,
             highlightbackground=BORDER,
         )
-        footer.grid(row=6, column=0, sticky="ew")
+        footer.grid(row=7, column=0, sticky="ew")
         footer.grid_columnconfigure(0, weight=1)
 
         tk.Label(
@@ -278,7 +297,33 @@ class SshUpdaterApp:
             state="readonly",
             style="Modern.TCombobox",
         )
-        self.combo_parallel.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        self.combo_parallel.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+
+        tk.Checkbutton(
+            footer,
+            text="Canary first server",
+            variable=self.var_canary,
+            bg=BG_SURFACE,
+            fg=FG_PRIMARY,
+            selectcolor=BG_CANVAS,
+            activebackground=BG_SURFACE,
+            activeforeground=FG_PRIMARY,
+            font=FONT_SMALL,
+            anchor="w",
+        ).grid(row=2, column=0, sticky="ew", pady=(0, 2))
+
+        tk.Checkbutton(
+            footer,
+            text="Stop on first error",
+            variable=self.var_stop_on_error,
+            bg=BG_SURFACE,
+            fg=FG_PRIMARY,
+            selectcolor=BG_CANVAS,
+            activebackground=BG_SURFACE,
+            activeforeground=FG_PRIMARY,
+            font=FONT_SMALL,
+            anchor="w",
+        ).grid(row=3, column=0, sticky="ew", pady=(0, 8))
 
         tk.Label(
             footer,
@@ -287,7 +332,7 @@ class SshUpdaterApp:
             fg=FG_MUTED,
             font=FONT_MONO,
             anchor="w",
-        ).grid(row=2, column=0, sticky="ew")
+        ).grid(row=4, column=0, sticky="ew")
 
     def _build_main_area(self, parent: tk.Widget) -> None:
         main = tk.Frame(parent, bg=BG_CANVAS, padx=16, pady=16)
@@ -438,6 +483,12 @@ class SshUpdaterApp:
         )
         self.btn_reboot.configure(state="disabled")
         self.btn_reboot.pack(side="right")
+
+        self.btn_rolling_reboot = make_button(
+            row2, "Rolling Reboot", self._on_rolling_reboot, variant="secondary", padx=12, pady=5
+        )
+        self.btn_rolling_reboot.configure(state="disabled")
+        self.btn_rolling_reboot.pack(side="right", padx=(0, 6))
 
         # Resizable Paned Split (Servers Table + Live Terminal)
         paned = tk.PanedWindow(
@@ -1015,6 +1066,7 @@ class SshUpdaterApp:
                 self.btn_edit,
                 self.btn_delete,
                 self.btn_reboot,
+                self.btn_rolling_reboot,
             ):
                 btn.configure(state="disabled")
             self.btn_stop.configure(state="normal")
@@ -1043,6 +1095,12 @@ class SshUpdaterApp:
                 )
             )
             self.btn_reboot.configure(state="normal" if can_reboot else "disabled")
+            any_reboot = any(
+                (s.alias in self.run_results and self.run_results[s.alias].reboot_required)
+                or s.last_reboot_required
+                for s in self.servers
+            )
+            self.btn_rolling_reboot.configure(state="normal" if any_reboot else "disabled")
 
     def _start_update_check(self) -> None:
         def check_worker() -> None:
@@ -1052,9 +1110,15 @@ class SshUpdaterApp:
 
         threading.Thread(target=check_worker, daemon=True).start()
 
+    def _on_open_schedule(self) -> None:
+        dlg = ScheduleDialog(self.root, self.db, self.db.list_groups())
+        self.root.wait_window(dlg)
+
     def _on_open_settings(self) -> None:
         dlg = SettingsDialog(self.root, self.db)
         self.root.wait_window(dlg)
+        if getattr(dlg, "profile_imported", False):
+            self._reload_servers_table()
 
     def _on_manage_groups(self) -> None:
         if self.is_running:
@@ -1109,7 +1173,7 @@ class SshUpdaterApp:
         self.root.wait_window(dlg)
         if dlg.result is None:
             return
-        alias, pw, enabled, notes, distro_key, group_name, autoremove, security_only, health_cmd = dlg.result
+        alias, pw, enabled, notes, distro_key, group_name, autoremove, security_only, health_cmd, pre_update_cmd = dlg.result
         try:
             self.db.add_server(
                 alias=alias,
@@ -1121,6 +1185,7 @@ class SshUpdaterApp:
                 autoremove=autoremove,
                 security_only=security_only,
                 health_check_cmd=health_cmd,
+                pre_update_cmd=pre_update_cmd,
             )
             self._reload_servers_table()
         except Exception as exc:
@@ -1136,7 +1201,7 @@ class SshUpdaterApp:
         self.root.wait_window(dlg)
         if dlg.result is None:
             return
-        alias, pw, enabled, notes, distro_key, group_name, autoremove, security_only, health_cmd = dlg.result
+        alias, pw, enabled, notes, distro_key, group_name, autoremove, security_only, health_cmd, pre_update_cmd = dlg.result
         try:
             self.db.update_server(
                 server_id=selected.id,
@@ -1149,6 +1214,7 @@ class SshUpdaterApp:
                 autoremove=autoremove,
                 security_only=security_only,
                 health_check_cmd=health_cmd,
+                pre_update_cmd=pre_update_cmd,
             )
             self._reload_servers_table()
         except Exception as exc:
@@ -1287,6 +1353,8 @@ class SshUpdaterApp:
                     runner=self.runner,
                     workers=workers,
                     check_only=check_only,
+                    stop_on_error=bool(self.var_stop_on_error.get()),
+                    canary=bool(self.var_canary.get()),
                     cancel_event=self.cancel_event,
                     on_server_start=on_server_start,
                     on_output=on_output,
@@ -1375,9 +1443,69 @@ class SshUpdaterApp:
         self.worker_thread = threading.Thread(target=worker, daemon=True)
         self.worker_thread.start()
 
+    def _on_rolling_reboot(self) -> None:
+        if self.is_running:
+            return
+        reboot_targets = [
+            s
+            for s in self.servers
+            if (s.alias in self.run_results and self.run_results[s.alias].reboot_required)
+            or s.last_reboot_required
+        ]
+        if not reboot_targets:
+            return
+
+        aliases_preview = ", ".join(s.alias for s in reboot_targets)
+        if not messagebox.askyesno(
+            "Confirm Rolling Reboot",
+            f"Sequentially reboot {len(reboot_targets)} server(s) one at a time and wait for SSH reconnect?\n\n"
+            f"Targets: {aliases_preview}",
+        ):
+            return
+
+        self._switch_view("dashboard")
+        self.cancel_event.clear()
+        self.is_running = True
+        self._refresh_buttons()
+        self._set_banner(
+            f"Starting rolling reboot for {len(reboot_targets)} server(s)...",
+            BG_WARNING,
+            FG_WARNING,
+            ACCENT_WARNING,
+        )
+        self._append_log(
+            f"\n=== Rolling Reboot ({len(reboot_targets)} server(s)) ===\n",
+            "warning",
+        )
+
+        def on_server_start(idx: int, total: int, target: ServerTarget) -> None:
+            self.ui_queue.put(("log", f"\n--- [{idx + 1}/{total}] Rebooting {target.alias} ---\n", "warning"))
+
+        def on_output(_target: ServerTarget, clean_line: str) -> None:
+            self.ui_queue.put(("log", clean_line, "normal"))
+
+        def on_server_done(alias: str, ok: bool, msg: str, finished_at: str) -> None:
+            self.ui_queue.put(("rolling_reboot_item_done", alias, ok, msg, finished_at))
+
+        def worker() -> None:
+            outcomes = run_rolling_reboot(
+                targets=reboot_targets,
+                db=self.db,
+                runner=self.runner,
+                cancel_event=self.cancel_event,
+                on_server_start=on_server_start,
+                on_output=on_output,
+                on_server_done=on_server_done,
+            )
+            self.ui_queue.put(("rolling_reboot_all_done", outcomes, len(reboot_targets)))
+
+        self.worker_thread = threading.Thread(target=worker, daemon=True)
+        self.worker_thread.start()
+
     def _handle_server_stage(self, idx: int, alias: str, total: int, stage: str) -> None:
         stage_labels = {
             "connecting": "Connecting...",
+            "pre_update": "Running pre-update hook...",
             "updating": "Checking for updates...",
             "upgrading": "Installing updates...",
             "checking_reboot": "Checking reboot status...",
@@ -1587,14 +1715,40 @@ class SshUpdaterApp:
         self._refresh_history_tab()
         self._refresh_buttons()
 
-        if not cancelled and self.run_results:
-            cfg = load_notification_config(self.db)
-            if cfg.desktop_enabled or cfg.webhook_type != "none":
-                snapshot = list(self.run_results.values())
-                threading.Thread(
-                    target=lambda: notify_batch_summary(cfg, snapshot, check_only=check_only),
-                    daemon=True,
-                ).start()
+    def _handle_rolling_reboot_item_done(self, alias: str, ok: bool, msg: str, finished_at: str) -> None:
+        row_id = self.row_by_alias.get(alias)
+        if row_id:
+            vals = list(self.tree.item(row_id, "values"))
+            if ok:
+                vals[4] = "Back online"
+                vals[6] = "No"
+                vals[7] = finished_at
+                self.tree.item(row_id, values=tuple(vals), tags=("uptodate",))
+                if alias in self.run_results:
+                    self.run_results[alias].reboot_required = False
+            else:
+                vals[4] = f"Reboot failed: {msg}"
+                vals[7] = finished_at
+                self.tree.item(row_id, values=tuple(vals), tags=("error",))
+
+    def _handle_rolling_reboot_all_done(self, outcomes: list[tuple[str, bool, str]], total: int) -> None:
+        self.is_running = False
+        succeeded = sum(1 for _a, ok, _m in outcomes if ok)
+        failed = sum(1 for _a, ok, _m in outcomes if not ok)
+        summary = f"Rolling reboot finished: {succeeded}/{total} online | {failed} failed"
+        if failed > 0:
+            self._set_banner(summary, BG_ERROR, FG_ERROR, ACCENT_ERROR)
+            self._append_log(f"\n=== {summary} ===\n", "error")
+        else:
+            self._set_banner(summary, BG_SUCCESS, FG_SUCCESS, ACCENT_SUCCESS)
+            self._append_log(f"\n=== {summary} ===\n", "success")
+
+        selected_group = self.var_group_filter.get()
+        group_arg = None if selected_group == "All Groups" else selected_group
+        self.servers = self.db.list_servers(only_enabled=False, group_name=group_arg)
+        self._update_kpis()
+        self._refresh_history_tab()
+        self._refresh_buttons()
 
     def _poll_queue(self) -> None:
         try:
@@ -1613,6 +1767,10 @@ class SshUpdaterApp:
                     self._handle_test_done(item[1], item[2], item[3], item[4])
                 elif kind == "reboot_done":
                     self._handle_reboot_done(item[1], item[2], item[3], item[4])
+                elif kind == "rolling_reboot_item_done":
+                    self._handle_rolling_reboot_item_done(item[1], item[2], item[3], item[4])
+                elif kind == "rolling_reboot_all_done":
+                    self._handle_rolling_reboot_all_done(item[1], item[2])
                 elif kind == "update_available":
                     tag, url = item[1], item[2]
                     self.lbl_update_badge.configure(text=f"Update {tag}")

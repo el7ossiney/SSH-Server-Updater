@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS servers (
     autoremove INTEGER NOT NULL DEFAULT 0,
     security_only INTEGER NOT NULL DEFAULT 0,
     health_check_cmd TEXT NOT NULL DEFAULT '',
+    pre_update_cmd TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
     notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
@@ -47,6 +48,7 @@ CREATE TABLE IF NOT EXISTS run_logs (
     upgraded INTEGER NOT NULL DEFAULT 0,
     reboot_required INTEGER NOT NULL DEFAULT 0,
     reboot_packages TEXT NOT NULL DEFAULT '',
+    packages TEXT NOT NULL DEFAULT '',
     error_message TEXT NOT NULL DEFAULT '',
     output_log TEXT NOT NULL DEFAULT ''
 );
@@ -134,6 +136,18 @@ class DatabaseStore:
                     conn.execute(
                         "ALTER TABLE servers ADD COLUMN health_check_cmd TEXT NOT NULL DEFAULT ''"
                     )
+                if "pre_update_cmd" not in cols:
+                    conn.execute(
+                        "ALTER TABLE servers ADD COLUMN pre_update_cmd TEXT NOT NULL DEFAULT ''"
+                    )
+                log_cols = {
+                    str(row["name"])
+                    for row in conn.execute("PRAGMA table_info(run_logs)").fetchall()
+                }
+                if "packages" not in log_cols:
+                    conn.execute(
+                        "ALTER TABLE run_logs ADD COLUMN packages TEXT NOT NULL DEFAULT ''"
+                    )
                 now = _now_str()
                 conn.execute(
                     "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?, ?)",
@@ -167,6 +181,7 @@ class DatabaseStore:
             autoremove=bool(row["autoremove"]),
             security_only=bool(row["security_only"]),
             health_check_cmd=str(row["health_check_cmd"] or ""),
+            pre_update_cmd=str(row["pre_update_cmd"] or ""),
             enabled=bool(row["enabled"]),
             notes=str(row["notes"] or ""),
             last_run_at=str(row["last_run_at"] or ""),
@@ -192,6 +207,7 @@ class DatabaseStore:
             upgraded=bool(row["upgraded"]),
             reboot_required=bool(row["reboot_required"]),
             reboot_packages=_decode_packages(str(row["reboot_packages"] or "")),
+            packages=_decode_packages(str(row["packages"] if "packages" in row.keys() else "")),
             error_message=str(row["error_message"] or ""),
             output_log=str(row["output_log"] or "") if include_output else "",
         )
@@ -316,6 +332,7 @@ class DatabaseStore:
         autoremove: bool = False,
         security_only: bool = False,
         health_check_cmd: str = "",
+        pre_update_cmd: str = "",
     ) -> int:
         """Insert a new server with OS-encrypted sudo password."""
         clean_alias = alias.strip()
@@ -336,8 +353,9 @@ class DatabaseStore:
                         """
                         INSERT INTO servers (
                             alias, sudo_password_enc, distro, group_name,
-                            autoremove, security_only, health_check_cmd, enabled, notes, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            autoremove, security_only, health_check_cmd, pre_update_cmd,
+                            enabled, notes, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             clean_alias,
@@ -347,6 +365,7 @@ class DatabaseStore:
                             1 if autoremove else 0,
                             1 if security_only else 0,
                             health_check_cmd.strip(),
+                            pre_update_cmd.strip(),
                             1 if enabled else 0,
                             notes.strip(),
                             _now_str(),
@@ -368,6 +387,7 @@ class DatabaseStore:
         autoremove: bool = False,
         security_only: bool = False,
         health_check_cmd: str = "",
+        pre_update_cmd: str = "",
     ) -> None:
         """Update server fields; preserve existing password if sudo_password is None."""
         clean_alias = alias.strip()
@@ -388,7 +408,8 @@ class DatabaseStore:
                             """
                             UPDATE servers
                             SET alias = ?, distro = ?, group_name = ?, autoremove = ?,
-                                security_only = ?, health_check_cmd = ?, enabled = ?, notes = ?
+                                security_only = ?, health_check_cmd = ?, pre_update_cmd = ?,
+                                enabled = ?, notes = ?
                             WHERE id = ?
                             """,
                             (
@@ -398,6 +419,7 @@ class DatabaseStore:
                                 1 if autoremove else 0,
                                 1 if security_only else 0,
                                 health_check_cmd.strip(),
+                                pre_update_cmd.strip(),
                                 1 if enabled else 0,
                                 notes.strip(),
                                 server_id,
@@ -410,7 +432,7 @@ class DatabaseStore:
                             UPDATE servers
                             SET alias = ?, sudo_password_enc = ?, distro = ?, group_name = ?,
                                 autoremove = ?, security_only = ?, health_check_cmd = ?,
-                                enabled = ?, notes = ?
+                                pre_update_cmd = ?, enabled = ?, notes = ?
                             WHERE id = ?
                             """,
                             (
@@ -421,6 +443,7 @@ class DatabaseStore:
                                 1 if autoremove else 0,
                                 1 if security_only else 0,
                                 health_check_cmd.strip(),
+                                pre_update_cmd.strip(),
                                 1 if enabled else 0,
                                 notes.strip(),
                                 server_id,
@@ -502,8 +525,8 @@ class DatabaseStore:
                     INSERT INTO run_logs (
                         batch_id, alias, action, started_at, finished_at,
                         duration_sec, status, success, updates_found, upgraded,
-                        reboot_required, reboot_packages, error_message, output_log
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        reboot_required, reboot_packages, packages, error_message, output_log
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         entry.batch_id,
@@ -518,6 +541,7 @@ class DatabaseStore:
                         1 if entry.upgraded else 0,
                         1 if entry.reboot_required else 0,
                         _encode_packages(entry.reboot_packages),
+                        _encode_packages(entry.packages),
                         entry.error_message,
                         entry.output_log,
                     ),
@@ -537,7 +561,7 @@ class DatabaseStore:
                     """
                     SELECT id, batch_id, alias, action, started_at, finished_at,
                            duration_sec, status, success, updates_found, upgraded,
-                           reboot_required, reboot_packages, error_message, '' AS output_log
+                           reboot_required, reboot_packages, packages, error_message, '' AS output_log
                     FROM run_logs
                     WHERE alias = ?
                     ORDER BY id DESC
@@ -550,7 +574,7 @@ class DatabaseStore:
                     """
                     SELECT id, batch_id, alias, action, started_at, finished_at,
                            duration_sec, status, success, updates_found, upgraded,
-                           reboot_required, reboot_packages, error_message, '' AS output_log
+                           reboot_required, reboot_packages, packages, error_message, '' AS output_log
                     FROM run_logs
                     ORDER BY id DESC
                     LIMIT ?

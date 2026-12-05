@@ -3,6 +3,7 @@
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Callable
 
 from ssh_updater.domain.distros import build_test_connection_script, build_update_script
@@ -217,6 +218,19 @@ class SshAliasRunner:
                 check_only=check_only,
             )
 
+        if not check_only and target.pre_update_cmd.strip():
+            on_stage("pre_update")
+            on_output(f"\nRunning pre-update hook: {target.pre_update_cmd.strip()}\n")
+            pre_ok, pre_msg = self.run_pre_update(target, on_output, cancel_event)
+            if not pre_ok:
+                return ServerRunResult(
+                    alias=alias,
+                    success=False,
+                    error_message=pre_msg,
+                    cancelled=cancel_event.is_set(),
+                    check_only=False,
+                )
+
         remote_script = build_update_script(
             target.distro,
             check_only=check_only,
@@ -232,8 +246,10 @@ class SshAliasRunner:
             "was_check_only": check_only,
             "low_disk_info": None,
             "reboot_required": False,
+            "capturing_packages": False,
         }
         reboot_packages: list[str] = []
+        updated_packages: list[str] = []
         seen_pkgs: set[str] = set()
         captured_lines: list[str] = []
 
@@ -242,6 +258,7 @@ class SshAliasRunner:
             if stripped.startswith("__DISTRO__:"):
                 return
             if stripped.startswith("__STAGE__:"):
+                state["capturing_packages"] = False
                 stage_map = {
                     "UPDATE": "updating",
                     "UPGRADE": "upgrading",
@@ -253,26 +270,33 @@ class SshAliasRunner:
                 return
             if stripped.startswith("__UPDATES_COUNT__:"):
                 try:
-                    state["updates_found"] = int(stripped.split(":", 1)[1].strip())
+                    cnt = int(stripped.split(":", 1)[1].strip())
+                    state["updates_found"] = cnt
+                    state["capturing_packages"] = cnt > 0
                 except ValueError:
                     pass
                 return
             if stripped == "__NO_UPDATES__":
+                state["capturing_packages"] = False
                 state["upgraded"] = False
                 return
             if stripped == "__CHECK_ONLY__":
+                state["capturing_packages"] = False
                 state["was_check_only"] = True
                 state["upgraded"] = False
                 return
             if stripped.startswith("__UPGRADED__:"):
+                state["capturing_packages"] = False
                 state["upgraded"] = True
                 return
             if stripped.startswith("__LOW_DISK__:"):
+                state["capturing_packages"] = False
                 parts = stripped.split(":", 2)
                 if len(parts) == 3:
                     state["low_disk_info"] = (parts[1], parts[2])
                 return
             if stripped == "__REBOOT_REQUIRED__":
+                state["capturing_packages"] = False
                 state["reboot_required"] = True
                 return
             if stripped.startswith("__REBOOT_PKG__:"):
@@ -282,8 +306,14 @@ class SshAliasRunner:
                     reboot_packages.append(pkg)
                 return
             if stripped == "__NO_REBOOT__":
+                state["capturing_packages"] = False
                 state["reboot_required"] = False
                 return
+
+            if state["capturing_packages"]:
+                pkg_line = stripped.strip()
+                if pkg_line and len(updated_packages) < 200:
+                    updated_packages.append(pkg_line)
 
             captured_lines.append(line)
             on_output(line)
@@ -297,6 +327,7 @@ class SshAliasRunner:
                 success=False,
                 error_message=f"Failed to start ssh: {exc}",
                 check_only=check_only,
+                packages=updated_packages,
             )
 
         if cancel_event.is_set():
@@ -310,6 +341,7 @@ class SshAliasRunner:
                 error_message="Operation cancelled by user.",
                 cancelled=True,
                 check_only=bool(state["was_check_only"]),
+                packages=updated_packages,
             )
 
         if exit_code != 0:
@@ -328,6 +360,7 @@ class SshAliasRunner:
                 reboot_packages=reboot_packages,
                 error_message=error_msg,
                 check_only=bool(state["was_check_only"]),
+                packages=updated_packages,
             )
 
         health_ok: bool | None = None
@@ -349,6 +382,7 @@ class SshAliasRunner:
                     check_only=bool(state["was_check_only"]),
                     health_ok=False,
                     health_message=health_message,
+                    packages=updated_packages,
                 )
 
         return ServerRunResult(
@@ -361,7 +395,42 @@ class SshAliasRunner:
             check_only=bool(state["was_check_only"]),
             health_ok=health_ok,
             health_message=health_message,
+            packages=updated_packages,
         )
+
+    def _run_hook_command(
+        self,
+        target: ServerTarget,
+        command_text: str,
+        label: str,
+        on_output: Callable[[str], None],
+        cancel_event: threading.Event,
+    ) -> tuple[bool, str]:
+        alias = target.alias.strip()
+        clean_cmd = command_text.strip()
+        if not clean_cmd:
+            return True, ""
+
+        cmd = self._build_ssh_command(alias, clean_cmd)
+        try:
+            exit_code = self._run_process(cmd, "", on_output, cancel_event)
+        except Exception as exc:
+            return False, f"{label} failed to start ssh: {exc}"
+
+        if cancel_event.is_set():
+            return False, f"{label} cancelled."
+        if exit_code != 0:
+            return False, f"{label} failed (exit code {exit_code})."
+        return True, f"{label} passed."
+
+    def run_pre_update(
+        self,
+        target: ServerTarget,
+        on_output: Callable[[str], None],
+        cancel_event: threading.Event,
+    ) -> tuple[bool, str]:
+        """Run a user-configured pre-update hook command before applying updates."""
+        return self._run_hook_command(target, target.pre_update_cmd, "Pre-update hook", on_output, cancel_event)
 
     def run_health_check(
         self,
@@ -370,22 +439,59 @@ class SshAliasRunner:
         cancel_event: threading.Event,
     ) -> tuple[bool, str]:
         """Run a user-configured post-update health check command on the server."""
-        alias = target.alias.strip()
-        health_cmd = target.health_check_cmd.strip()
-        if not health_cmd:
-            return True, ""
+        return self._run_hook_command(target, target.health_check_cmd, "Health check", on_output, cancel_event)
 
-        cmd = self._build_ssh_command(alias, health_cmd)
-        try:
-            exit_code = self._run_process(cmd, "", on_output, cancel_event)
-        except Exception as exc:
-            return False, f"Health check failed to start ssh: {exc}"
+    def wait_for_reconnect(
+        self,
+        target: ServerTarget,
+        cancel_event: threading.Event,
+        timeout_sec: int = 180,
+        poll_interval: int = 5,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> tuple[bool, str]:
+        """Poll SSH connectivity until the rebooted server accepts connections or times out."""
+        alias = target.alias.strip()
+        if not alias:
+            return False, "Empty SSH alias."
+
+        probe_cmd = [
+            self.ssh_executable,
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "--",
+            alias,
+            "true",
+        ]
+        timeout_total = max(1.0, float(timeout_sec))
+        step = max(0.1, float(poll_interval))
+        elapsed = 0.0
+        deadline = time.monotonic() + timeout_total
+
+        while elapsed < timeout_total and time.monotonic() < deadline:
+            if cancel_event.is_set():
+                return False, "Reconnect wait cancelled."
+            try:
+                exit_code = self._run_process(probe_cmd, "", lambda _s: None, cancel_event)
+                if exit_code == 0:
+                    return True, f"{alias} is back online."
+            except Exception:
+                pass
+            if cancel_event.is_set():
+                return False, "Reconnect wait cancelled."
+            sleep_for = min(step, max(0.0, timeout_total - elapsed), max(0.0, deadline - time.monotonic()))
+            if sleep_for <= 0:
+                break
+            sleep_fn(sleep_for)
+            elapsed += sleep_for
 
         if cancel_event.is_set():
-            return False, "Health check cancelled."
-        if exit_code != 0:
-            return False, f"Health check failed (exit code {exit_code})."
-        return True, "Health check passed."
+            return False, "Reconnect wait cancelled."
+        return False, f"Timed out waiting for {alias} to reconnect."
 
     def reboot_server(
         self,

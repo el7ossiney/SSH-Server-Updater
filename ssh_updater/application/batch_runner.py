@@ -1,4 +1,4 @@
-"""Shared parallel batch execution and SQLite run-logging orchestrator."""
+"""Shared parallel batch execution, canary/stop-on-error, rolling reboot, and SQLite run-logging orchestrator."""
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -6,8 +6,8 @@ import threading
 import time
 from typing import Callable
 
-from ssh_updater.infrastructure.db_store import DatabaseStore
 from ssh_updater.domain.models import RunLogEntry, ServerRunResult, ServerTarget
+from ssh_updater.infrastructure.db_store import DatabaseStore
 from ssh_updater.infrastructure.ssh_runner import SshAliasRunner, scrub_secret
 
 
@@ -35,26 +35,28 @@ def run_batch(
     workers: int,
     check_only: bool = False,
     security_only: bool = False,
+    stop_on_error: bool = False,
+    canary: bool = False,
     cancel_event: threading.Event | None = None,
     on_server_start: Callable[[int, int, ServerTarget], None] | None = None,
     on_output: Callable[[ServerTarget, str], None] | None = None,
     on_stage: Callable[[int, str, int, str], None] | None = None,
     on_server_done: Callable[[ServerRunResult, str, str], None] | None = None,
 ) -> list[ServerRunResult]:
-    """Execute a batch of server updates/checks in parallel and persist run logs."""
+    """Execute server checks/updates with optional canary stage and stop-on-error safety."""
     if not targets:
         return []
 
     total = len(targets)
-    effective_workers = 1 if total <= 1 else max(1, min(int(workers), total))
     batch_id = datetime.now().strftime("%Y%m%d-%H%M%S")
     cancel_ev = cancel_event or threading.Event()
+    abort_ev = threading.Event()
     results: list[ServerRunResult] = []
     results_lock = threading.Lock()
 
-    def run_one(idx: int, target: ServerTarget) -> None:
-        if cancel_ev.is_set():
-            return
+    def run_one(idx: int, target: ServerTarget) -> ServerRunResult | None:
+        if cancel_ev.is_set() or abort_ev.is_set():
+            return None
 
         started_at = _now_str()
         t0 = time.monotonic()
@@ -101,6 +103,7 @@ def run_batch(
                 upgraded=result.upgraded,
                 reboot_required=result.reboot_required,
                 reboot_packages=list(result.reboot_packages),
+                packages=list(result.packages),
                 error_message=scrub_secret(result.error_message, target.sudo_password),
                 output_log=scrub_secret("".join(server_lines), target.sudo_password),
             )
@@ -116,12 +119,138 @@ def run_batch(
 
         with results_lock:
             results.append(result)
+        if stop_on_error and not result.success and not result.cancelled:
+            abort_ev.set()
         if on_server_done is not None:
             on_server_done(result, db_status, finished_at)
+        return result
 
-    with ThreadPoolExecutor(max_workers=effective_workers) as pool:
-        futures = [pool.submit(run_one, idx, target) for idx, target in enumerate(targets)]
-        for fut in as_completed(futures):
-            fut.result()
+    remaining_start = 0
+    if canary and total > 1:
+        canary_res = run_one(0, targets[0])
+        if canary_res is None or not canary_res.success or cancel_ev.is_set():
+            if on_output is not None and not cancel_ev.is_set():
+                on_output(
+                    targets[0],
+                    f"\n[CANARY] Halting remaining {total - 1} server(s) because canary '{targets[0].alias}' failed.\n",
+                )
+            return results
+        remaining_start = 1
+
+    remaining = targets[remaining_start:]
+    if remaining:
+        effective_workers = 1 if len(remaining) <= 1 else max(1, min(int(workers), len(remaining)))
+        with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+            futures = [
+                pool.submit(run_one, idx, target)
+                for idx, target in enumerate(remaining, start=remaining_start)
+            ]
+            for fut in as_completed(futures):
+                fut.result()
 
     return results
+
+
+def run_rolling_reboot(
+    targets: list[ServerTarget],
+    db: DatabaseStore,
+    runner: SshAliasRunner,
+    cancel_event: threading.Event | None = None,
+    wait_reconnect: bool = True,
+    timeout_sec: int = 180,
+    poll_interval: int = 5,
+    on_server_start: Callable[[int, int, ServerTarget], None] | None = None,
+    on_output: Callable[[ServerTarget, str], None] | None = None,
+    on_server_done: Callable[[str, bool, str, str], None] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> list[tuple[str, bool, str]]:
+    """Sequentially reboot targets one at a time, waiting for SSH reconnect between nodes."""
+    if not targets:
+        return []
+
+    total = len(targets)
+    batch_id = datetime.now().strftime("%Y%m%d-%H%M%S")
+    cancel_ev = cancel_event or threading.Event()
+    outcomes: list[tuple[str, bool, str]] = []
+
+    for idx, target in enumerate(targets):
+        if cancel_ev.is_set():
+            break
+
+        started_at = _now_str()
+        t0 = time.monotonic()
+        lines: list[str] = []
+
+        if on_server_start is not None:
+            on_server_start(idx, total, target)
+
+        def handle_output(line: str) -> None:
+            clean = scrub_secret(line, target.sudo_password)
+            lines.append(clean)
+            if on_output is not None:
+                on_output(target, clean)
+
+        ok, msg = runner.reboot_server(
+            target=target,
+            on_output=handle_output,
+            cancel_event=cancel_ev,
+        )
+
+        if ok and wait_reconnect and not cancel_ev.is_set():
+            handle_output(f"\nWaiting for {target.alias} to come back online...\n")
+            re_ok, re_msg = runner.wait_for_reconnect(
+                target=target,
+                cancel_event=cancel_ev,
+                timeout_sec=timeout_sec,
+                poll_interval=poll_interval,
+                sleep_fn=sleep_fn,
+            )
+            if re_ok:
+                msg = f"{msg} ({re_msg})"
+                handle_output(f"[{target.alias}] {re_msg}\n")
+            else:
+                ok = False
+                msg = re_msg
+                handle_output(f"[{target.alias}] ERROR: {re_msg}\n")
+
+        finished_at = _now_str()
+        duration_sec = round(time.monotonic() - t0, 2)
+        status = "reboot_initiated" if ok else "reboot_failed"
+
+        db.record_run(
+            RunLogEntry(
+                alias=target.alias,
+                action="reboot",
+                batch_id=batch_id,
+                started_at=started_at,
+                finished_at=finished_at,
+                duration_sec=duration_sec,
+                status=status,
+                success=ok,
+                error_message="" if ok else scrub_secret(msg, target.sudo_password),
+                output_log=scrub_secret("".join(lines), target.sudo_password),
+            )
+        )
+        if ok:
+            db.update_server_last_run(
+                alias=target.alias,
+                status=status,
+                updates_found=target.last_updates,
+                reboot_required=False,
+                reboot_packages=[],
+                finished_at=finished_at,
+            )
+
+        outcomes.append((target.alias, ok, msg))
+        if on_server_done is not None:
+            on_server_done(target.alias, ok, msg, finished_at)
+
+        if not ok or cancel_ev.is_set():
+            if not ok and idx + 1 < total and on_output is not None:
+                on_output(
+                    target,
+                    f"\n[ROLLING REBOOT] Halted after failure on '{target.alias}'.\n",
+                )
+            break
+
+    return outcomes

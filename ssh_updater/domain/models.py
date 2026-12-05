@@ -15,6 +15,7 @@ class ServerTarget:
     autoremove: bool = False
     security_only: bool = False
     health_check_cmd: str = ""
+    pre_update_cmd: str = ""
     enabled: bool = True
     notes: str = ""
     last_run_at: str = ""
@@ -39,6 +40,7 @@ class ServerRunResult:
     check_only: bool = False
     health_ok: bool | None = None
     health_message: str = ""
+    packages: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -59,4 +61,5 @@ class RunLogEntry:
     reboot_packages: list[str] = field(default_factory=list)
     error_message: str = ""
     output_log: str = ""
+    packages: list[str] = field(default_factory=list)
     id: int | None = None

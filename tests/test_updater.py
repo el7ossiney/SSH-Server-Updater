@@ -1,11 +1,13 @@
 """Unit tests for SSH Server Updater modules, CLI, alerts, and persistence."""
 
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta
 import io
 import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -15,8 +17,8 @@ import urllib.error
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from ssh_updater import resolve_data_dir
-
+from ssh_updater import APP_VERSION, resolve_data_dir
+from ssh_updater.application.batch_runner import run_batch, run_rolling_reboot
 from ssh_updater.application.cli import run_cli
 from ssh_updater.domain.distros import (
     DISTROS,
@@ -33,8 +35,19 @@ from ssh_updater.infrastructure.env_loader import load_targets, normalize_alias_
 from ssh_updater.infrastructure.notifier import (
     NotificationConfig,
     notify_batch_summary,
+    save_notification_config,
     send_webhook,
     validate_https_url,
+)
+from ssh_updater.infrastructure.profile_io import export_profile, import_profile
+from ssh_updater.infrastructure.scheduler import (
+    ScheduleSpec,
+    build_command_parts,
+    install_schedule,
+    query_schedule,
+    remove_schedule,
+    validate_schedule_name,
+    validate_time_hhmm,
 )
 from ssh_updater.infrastructure.secret_box import protect_secret, unprotect_secret
 from ssh_updater.infrastructure.ssh_config_parser import parse_ssh_config_hosts
@@ -1433,6 +1446,311 @@ class TestV20Features(unittest.TestCase):
                     sys, "platform", "linux"
                 ):
                     self.assertEqual(resolve_data_dir(), fake_xdg / "ssh-server-updater")
+
+
+class TestV21Features(unittest.TestCase):
+    def test_pre_update_hook_fail_pass_and_packages_capture(self) -> None:
+        # 1. Pre-update hook failure aborts before update command runs
+        cmds_fail: list[list[str]] = []
+
+        def fail_factory(cmd, **_kwargs):
+            cmds_fail.append(list(cmd))
+            return FakePopenProcess(lines=[b"snapshot error\n"], exit_code=2)
+
+        runner_fail = SshAliasRunner(popen_factory=fail_factory)
+        res_fail = runner_fail.run_server(
+            target=ServerTarget(alias="web1", sudo_password="pw", pre_update_cmd="/usr/local/bin/pre.sh"),
+            on_output=lambda _s: None,
+            on_stage=lambda _s: None,
+            cancel_event=threading.Event(),
+        )
+        self.assertFalse(res_fail.success)
+        self.assertIn("Pre-update hook failed", res_fail.error_message)
+        self.assertEqual(len(cmds_fail), 1)
+
+        # 2. Pre-update passes and package list lines are captured & saved to DB
+        procs_ok = [
+            FakePopenProcess(lines=[b"pre ok\n"], exit_code=0),
+            FakePopenProcess(
+                lines=[
+                    b"__STAGE__:UPDATE\n",
+                    b"__UPDATES_COUNT__:2\n",
+                    b"Inst curl [8.0] (8.1 Ubuntu)\n",
+                    b"Inst openssl [3.0] (3.1 Ubuntu)\n",
+                    b"__STAGE__:UPGRADE\n",
+                    b"__UPGRADED__:2\n",
+                    b"__NO_REBOOT__\n",
+                ],
+                exit_code=0,
+            ),
+        ]
+        runner_ok = SshAliasRunner(popen_factory=lambda *_a, **_kw: procs_ok.pop(0))
+        res_ok = runner_ok.run_server(
+            target=ServerTarget(alias="web1", sudo_password="pw", pre_update_cmd="echo pre"),
+            on_output=lambda _s: None,
+            on_stage=lambda _s: None,
+            cancel_event=threading.Event(),
+        )
+        self.assertTrue(res_ok.success)
+        self.assertEqual(res_ok.packages, ["Inst curl [8.0] (8.1 Ubuntu)", "Inst openssl [3.0] (3.1 Ubuntu)"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseStore(Path(tmp) / "v21.db")
+            db.add_server("web1", "pw", pre_update_cmd="echo pre")
+            srv = db.list_servers()[0]
+            self.assertEqual(srv.pre_update_cmd, "echo pre")
+            log_id = db.record_run(
+                RunLogEntry(
+                    alias="web1",
+                    action="update",
+                    batch_id="b1",
+                    started_at="2026-12-05 20:00:00",
+                    finished_at="2026-12-05 20:00:05",
+                    duration_sec=5.0,
+                    status="upgraded",
+                    success=True,
+                    updates_found=2,
+                    upgraded=True,
+                    packages=res_ok.packages,
+                )
+            )
+            fetched = db.get_log_by_id(log_id)
+            assert fetched is not None
+            self.assertEqual(fetched.packages, res_ok.packages)
+
+    def test_canary_and_stop_on_error_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseStore(Path(tmp) / "batch.db")
+            t1 = ServerTarget(alias="canary-node", sudo_password="pw")
+            t2 = ServerTarget(alias="prod-1", sudo_password="pw")
+            t3 = ServerTarget(alias="prod-2", sudo_password="pw")
+            for t in (t1, t2, t3):
+                db.add_server(t.alias, t.sudo_password)
+
+            # Canary fails -> remaining 2 never execute
+            called_aliases: list[str] = []
+
+            def canary_fail_factory(cmd, **_kwargs):
+                alias = cmd[-2]
+                called_aliases.append(alias)
+                return FakePopenProcess(lines=[b"ssh: connect: Connection refused\n"], exit_code=255)
+
+            res_canary_fail = run_batch(
+                targets=[t1, t2, t3],
+                db=db,
+                runner=SshAliasRunner(popen_factory=canary_fail_factory),
+                workers=3,
+                canary=True,
+            )
+            self.assertEqual(len(res_canary_fail), 1)
+            self.assertEqual(called_aliases, ["canary-node"])
+
+            # stop_on_error sequentially stops on second server failure
+            called_seq: list[str] = []
+
+            def stop_on_err_factory(cmd, **_kwargs):
+                alias = cmd[-2]
+                called_seq.append(alias)
+                if alias == "prod-1":
+                    return FakePopenProcess(lines=[b"ssh: connect: Connection refused\n"], exit_code=255)
+                return FakePopenProcess(
+                    lines=[b"__UPDATES_COUNT__:0\n", b"__NO_UPDATES__\n", b"__NO_REBOOT__\n"],
+                    exit_code=0,
+                )
+
+            res_stop = run_batch(
+                targets=[t1, t2, t3],
+                db=db,
+                runner=SshAliasRunner(popen_factory=stop_on_err_factory),
+                workers=1,
+                canary=True,
+                stop_on_error=True,
+            )
+            self.assertEqual(called_seq, ["canary-node", "prod-1"])
+            self.assertEqual(len(res_stop), 2)
+
+    def test_rolling_reboot_sequential_and_halt_on_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseStore(Path(tmp) / "rolling.db")
+            s1 = ServerTarget(alias="node1", sudo_password="pw")
+            s2 = ServerTarget(alias="node2", sudo_password="pw")
+            s3 = ServerTarget(alias="node3", sudo_password="pw")
+            for s in (s1, s2, s3):
+                db.add_server(s.alias, s.sudo_password)
+                db.update_server_last_run(s.alias, "upgraded", 1, True, ["linux-image"], "2026-12-05 20:00:00")
+
+            # node1 reboots & reconnects on 2nd probe; node2 fails reboot -> node3 skipped
+            procs = [
+                FakePopenProcess(lines=[b"Connection closed\n"], exit_code=255),
+                FakePopenProcess(lines=[], exit_code=255),
+                FakePopenProcess(lines=[], exit_code=0),
+                FakePopenProcess(lines=[b"sudo: 1 incorrect password attempt\n"], exit_code=1),
+            ]
+            outcomes = run_rolling_reboot(
+                targets=[s1, s2, s3],
+                db=db,
+                runner=SshAliasRunner(popen_factory=lambda *_a, **_kw: procs.pop(0)),
+                wait_reconnect=True,
+                timeout_sec=10,
+                poll_interval=1,
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(len(outcomes), 2)
+            self.assertTrue(outcomes[0][1])
+            self.assertEqual(outcomes[0][0], "node1")
+            self.assertFalse(outcomes[1][1])
+            self.assertEqual(outcomes[1][0], "node2")
+            refreshed_n1 = [s for s in db.list_servers() if s.alias == "node1"][0]
+            self.assertFalse(refreshed_n1.last_reboot_required)
+
+    def test_scheduler_validators_and_os_commands(self) -> None:
+        with self.assertRaises(ValueError):
+            validate_schedule_name("bad name!")
+        with self.assertRaises(ValueError):
+            validate_time_hhmm("25:99")
+
+        spec = ScheduleSpec(
+            name="NightlyCheck",
+            cadence="weekly",
+            time_hhmm="02:30",
+            weekday="MON",
+            group="Prod",
+            check_only=True,
+            canary=True,
+            notify=True,
+        )
+        script_p = Path("/app/main.py")
+        parts = build_command_parts(spec, executable="/usr/bin/python3", main_script=script_p)
+        self.assertEqual(
+            parts,
+            ["/usr/bin/python3", str(script_p), "--headless", "--check-only", "--canary", "--notify", "--group", "Prod"],
+        )
+
+        win_calls: list[list[str]] = []
+
+        def fake_win_run(cmd, **_kwargs):
+            win_calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="SUCCESS\n", stderr="")
+
+        ok_w, _ = install_schedule(spec, run_fn=fake_win_run, platform="win32")
+        self.assertTrue(ok_w)
+        self.assertIn("/SC", win_calls[-1])
+        self.assertIn("WEEKLY", win_calls[-1])
+        ok_q, _ = query_schedule("NightlyCheck", run_fn=fake_win_run, platform="win32")
+        self.assertTrue(ok_q)
+        ok_r, _ = remove_schedule("NightlyCheck", run_fn=fake_win_run, platform="win32")
+        self.assertTrue(ok_r)
+
+        crontab_state = {"text": "0 1 * * * /usr/bin/other\n"}
+
+        def fake_cron_run(cmd, **kwargs):
+            if cmd == ["crontab", "-l"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=crontab_state["text"], stderr="")
+            if cmd == ["crontab", "-"]:
+                crontab_state["text"] = kwargs.get("input", "")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="err")
+
+        ok_l, _ = install_schedule(spec, run_fn=fake_cron_run, platform="linux")
+        self.assertTrue(ok_l)
+        self.assertIn("# SSH-SERVER-UPDATER:NightlyCheck", crontab_state["text"])
+        ok_ql, _ = query_schedule("NightlyCheck", run_fn=fake_cron_run, platform="linux")
+        self.assertTrue(ok_ql)
+        ok_rl, _ = remove_schedule("NightlyCheck", run_fn=fake_cron_run, platform="linux")
+        self.assertTrue(ok_rl)
+        self.assertNotIn("NightlyCheck", crontab_state["text"])
+        self.assertIn("/usr/bin/other", crontab_state["text"])
+
+    def test_profile_export_import_excludes_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            src_db = DatabaseStore(tmp_dir / "src.db")
+            src_db.add_group("Prod")
+            src_db.add_server(
+                alias="api-prod",
+                sudo_password="UltraSecretPassword!",
+                distro="debian_ubuntu",
+                group_name="Prod",
+                autoremove=True,
+                security_only=True,
+                health_check_cmd="systemctl is-active nginx",
+                pre_update_cmd="/opt/backup.sh",
+                notes="Critical API",
+            )
+            save_notification_config(
+                src_db,
+                NotificationConfig(
+                    desktop_enabled=True,
+                    webhook_type="discord",
+                    webhook_url="https://discord.com/api/webhooks/99/SecretHookToken",
+                    only_on_alert=False,
+                ),
+            )
+
+            profile_file = tmp_dir / "profile.json"
+            count = export_profile(src_db, profile_file)
+            self.assertEqual(count, 1)
+            raw_text = profile_file.read_text(encoding="utf-8")
+            self.assertNotIn("UltraSecretPassword!", raw_text)
+            self.assertNotIn("SecretHookToken", raw_text)
+
+            dst_db = DatabaseStore(tmp_dir / "dst.db")
+            added, updated = import_profile(dst_db, profile_file)
+            self.assertEqual((added, updated), (1, 0))
+            dst_srv = dst_db.list_servers()[0]
+            self.assertEqual(dst_srv.alias, "api-prod")
+            self.assertEqual(dst_srv.sudo_password, "")
+            self.assertEqual(dst_srv.pre_update_cmd, "/opt/backup.sh")
+            self.assertEqual(dst_srv.health_check_cmd, "systemctl is-active nginx")
+            self.assertTrue(dst_srv.security_only)
+
+            dst_db.update_server(
+                server_id=dst_srv.id,  # type: ignore[arg-type]
+                alias="api-prod",
+                sudo_password="LocalOnlyPassword",
+                enabled=True,
+                group_name="Prod",
+            )
+            added2, updated2 = import_profile(dst_db, profile_file, overwrite_existing=True)
+            self.assertEqual((added2, updated2), (0, 1))
+            dst_srv_after = dst_db.list_servers()[0]
+            self.assertEqual(dst_srv_after.sudo_password, "LocalOnlyPassword")
+            self.assertEqual(dst_srv_after.pre_update_cmd, "/opt/backup.sh")
+
+    def test_cli_v21_json_and_profile_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_path = tmp_dir / "cli_v21.db"
+            db = DatabaseStore(db_path)
+            db.add_server("web1", "pw", group_name="Prod")
+
+            proc = FakePopenProcess(
+                lines=[
+                    b"__UPDATES_COUNT__:1\n",
+                    b"Inst nginx [1.24] (1.26 Ubuntu)\n",
+                    b"__CHECK_ONLY__\n",
+                    b"__NO_REBOOT__\n",
+                ],
+                exit_code=0,
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = run_cli(
+                    ["--headless", "--db", str(db_path), "--check-only", "--json"],
+                    runner=SshAliasRunner(popen_factory=lambda *_a, **_kw: proc),
+                )
+            self.assertEqual(code, 0)
+            data = json.loads(buf.getvalue())
+            self.assertEqual(data["version"], APP_VERSION)
+            self.assertEqual(data["summary"]["with_updates"], 1)
+            self.assertEqual(data["results"][0]["packages"], ["Inst nginx [1.24] (1.26 Ubuntu)"])
+
+            out_json = tmp_dir / "cli_profile.json"
+            buf_exp = io.StringIO()
+            with redirect_stdout(buf_exp):
+                code_exp = run_cli(["--headless", "--db", str(db_path), "--export-profile", str(out_json), "--json"])
+            self.assertEqual(code_exp, 0)
+            self.assertEqual(json.loads(buf_exp.getvalue())["exported_servers"], 1)
 
 
 if __name__ == "__main__":

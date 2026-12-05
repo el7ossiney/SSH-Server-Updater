@@ -4,16 +4,16 @@
 
 A modern, cross-platform desktop & CLI updater (Tkinter + SQLite + OpenSSH) for managing updates, security patches, health checks, and reboot detection across multiple Linux servers using your existing `~/.ssh/config` aliases.
 
-## Features (v2.0.0)
+## Features (v2.1.0)
 
+- **Built-in OS Scheduler**: Configure recurring headless checks/updates directly from the **Schedule** screen (Windows Task Scheduler or macOS/Linux `crontab`).
+- **Canary, Stop-on-Error & Rolling Reboot**: Run the first server alone as a canary (`--canary`), halt queued servers on failure (`--stop-on-error`), and reboot nodes sequentially while waiting for SSH reconnect (`--rolling-reboot`).
+- **Pre-Update Hooks & Post-Update Health Checks**: Run a per-server pre-update hook (e.g. backup/maintenance mode), security-only updates, post-update health verification, and store updated package lists in SQLite.
+- **Profile Backup & JSON CLI Output**: Export/import non-secret server/group profiles from **Settings** or CLI (`--export-profile` / `--import-profile`), plus machine-readable `--json` output.
 - **Cross-Platform Secret Security**: Stores `sudo` passwords and webhook tokens encrypted with **Windows DPAPI** on Windows, **macOS Keychain** on macOS, or **libsecret (`secret-tool`)** on Linux.
-- **Headless CLI & Scheduling**: Run automated checks/updates without opening the UI (`--headless --check-only --group Production --notify`) from Windows Task Scheduler or cron.
-- **Security Updates Only & Post-Update Health Checks**: Per-server options to install security updates only and run a post-update verification command (e.g. `systemctl is-active nginx`).
 - **Notifications & Webhooks**: Desktop notifications plus **Discord**, **Slack**, and **Telegram** webhook alerts (configurable in **Settings**, with "notify only on failure or reboot" support).
-- **In-App Update Checker**: Checks GitHub Releases on launch and shows a non-intrusive badge when a newer version is available.
-- **Modern Dark UI**: Navigation sidebar, live KPI cards, draggable panes, server groups (**Groups**), **Test Connection**, **Import SSH Config**, **Check Only**, **Run Selected**, parallel workers, and **Logs History** with CSV/TXT export and retention cleanup.
-- **Multi-Distribution Support**: Auto-detect, Ubuntu/Debian (`apt`), Fedora/RHEL/Rocky/Alma (`dnf`), CentOS Legacy (`yum`), Arch (`pacman`), openSUSE/SLES (`zypper`), and Alpine (`apk`).
-- **Pre-flight Disk Check & Clean Shutdown**: Checks `/` and `/boot` free space before upgrading and terminates all active SSH processes immediately when closed.
+- **In-App Update Checker & Modern Dark UI**: Sidebar navigation, live KPI cards, draggable panes, server **Groups**, **Test Connection**, **Import SSH Config**, **Check Only**, parallel workers, and **Logs History** with CSV/TXT export and retention cleanup.
+- **Multi-Distribution Support & Pre-flight Checks**: Auto-detect, Ubuntu/Debian (`apt`), Fedora/RHEL/Rocky/Alma (`dnf`), CentOS Legacy (`yum`), Arch (`pacman`), openSUSE/SLES (`zypper`), and Alpine (`apk`), with `/` & `/boot` free-space checks.
 
 ## Requirements
 
@@ -47,15 +47,23 @@ python main.py --headless --check-only --group Production --notify
 # Upgrade all enabled servers in parallel with security updates only
 python main.py --headless --security-only --parallel 5 --notify
 
+# Upgrade Production using canary-first, stop-on-error, rolling reboot, and JSON output
+python main.py --headless --group Production --canary --stop-on-error --rolling-reboot --json
+
+# Export / import non-secret profile JSON
+python main.py --headless --export-profile backup.json
+python main.py --headless --import-profile backup.json --overwrite-profile
+
 # Run a single server alias
 python main.py --headless --alias web1
 ```
 
 Works identically with the compiled executable (`SSH-Server-Updater.exe --headless ...`).
 
-## Windows SmartScreen & Code Signing
+## Code Signing Policy & Privacy
 
-The Windows installer (`SSH-Server-Updater-Setup.exe`) is built automatically on GitHub Actions without a commercial code-signing certificate, so Windows Defender SmartScreen will show *"Windows protected your PC"* until the binary is signed with a trusted certificate (or builds reputation):
+- **Code Signing:** Free open-source code signing application submitted to **SignPath Foundation** / [SignPath.io](https://signpath.io/). See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) and [PRIVACY.md](PRIVACY.md).
+- Until SignPath Foundation approval is active on a release, Windows Defender SmartScreen may display *"Windows protected your PC"*:
 
 1. Click **More info** -> **Run anyway**, **or** run directly from source with `python main.py` (never triggers SmartScreen).
 2. Verify the downloaded installer against `SHA256SUMS.txt` attached to every release:
@@ -82,10 +90,14 @@ SSH-Server-Updater/
 │   │   ├── db_store.py          # SQLite persistence & migrations
 │   │   ├── env_loader.py        # Legacy .env target loader
 │   │   ├── notifier.py          # Desktop notifications & Discord/Slack/Telegram webhooks
+│   │   ├── profile_io.py        # Non-secret JSON profile export/import
+│   │   ├── scheduler.py         # Windows Task Scheduler & POSIX crontab helper
 │   │   ├── secret_box.py        # DPAPI (Windows), Keychain (macOS), libsecret (Linux)
 │   │   ├── ssh_config_parser.py # ~/.ssh/config alias discovery
-│   │   ├── ssh_runner.py        # OpenSSH process execution & secret scrubbing
+│   │   ├── ssh_runner.py        # OpenSSH execution, hooks, reconnect & scrubbing
 │   │   └── update_checker.py    # GitHub Releases version checker
+├── CODE_SIGNING_POLICY.md       # SignPath Foundation code signing policy
+└── PRIVACY.md                   # Local-first privacy statement
 │   ├── application/
 │   │   ├── batch_runner.py      # Shared parallel worker pool & SQLite log writer
 │   │   └── cli.py               # Headless CLI argument parser & runner
