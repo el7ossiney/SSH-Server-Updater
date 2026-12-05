@@ -4,7 +4,14 @@
 
 A modern, cross-platform desktop & CLI updater (Tkinter + SQLite + OpenSSH) for managing updates, security patches, health checks, and reboot detection across multiple Linux servers using your existing `~/.ssh/config` aliases.
 
-## Features (v3.0.1)
+## Features (v3.2.0)
+
+- **Configurable SSH Timeouts, Keepalive & Smart Retries**: Tune `ConnectTimeout`, `ServerAliveInterval`, and pre-mutation transient network retries while failing fast on auth/sudo/host-key errors.
+- **One-Click SSH Terminal & Right-Click Context Menu**: Open native interactive SSH terminals (`wt.exe`, PowerShell, macOS Terminal, Linux terminals) directly from Dashboard, Fleet Console, and Health views.
+- **Scheduled Health Alerts, Deduplication & Trend History**: Schedule `--health-check` alerts with configurable Disk/RAM/SSL thresholds, alert deduplication, automatic `Recovered` notifications, and 7-day trend deltas in `health_logs`.
+- **Systemd Services, Docker Quick Monitor & SCP File Transfer**: Inspect/restart `systemd` units and Docker containers, view logs, and push/pull files across servers via OpenSSH `scp`.
+- **SSL Expiry Monitor & Read-Only Security Posture Audit**: Track Let's Encrypt & custom TLS certificate expiry dates, and run read-only firewall/`sshd_config`/fail2ban/open-port posture audits (`--security-audit`).
+- **Package Diff, Rollback Hints & Expanded Notifications**: Inspect `old -> new` package diffs with best-effort rollback hints, send alerts via Custom JSON Webhook or stdlib SMTP Email, and view `~/.ssh/config` ports & `ProxyJump` hops.
 
 - **Fleet Console & Saved Snippets**: Run ad-hoc commands (with optional `sudo`) across groups or multi-selected servers in parallel, manage reusable command snippets in SQLite, and export results.
 - **Health & Inventory View**: Collect OS, kernel, uptime, `/` disk usage, RAM %, and load average in parallel across your fleet with warning/critical thresholds and CSV export.
@@ -20,7 +27,7 @@ A modern, cross-platform desktop & CLI updater (Tkinter + SQLite + OpenSSH) for 
 - **Pre-Update Hooks & Post-Update Health Checks**: Run a per-server pre-update hook (e.g. backup/maintenance mode), security-only updates, post-update health verification, and store updated package lists in SQLite.
 - **Profile Backup & JSON CLI Output**: Export/import non-secret server/group profiles from **Settings** or CLI (`--export-profile` / `--import-profile`), plus machine-readable `--json` output.
 - **Cross-Platform Secret Security**: Stores `sudo` passwords and webhook tokens encrypted with **Windows DPAPI** on Windows, **macOS Keychain** on macOS, or **libsecret (`secret-tool`)** on Linux.
-- **Notifications & Webhooks**: Desktop notifications plus **Discord**, **Slack**, and **Telegram** webhook alerts (configurable in **Settings**, with "notify only on failure or reboot" support).
+- **Notifications & Webhooks**: Desktop notifications plus **Discord**, **Slack**, **Telegram**, **Custom JSON Webhook**, and **SMTP Email** alerts (configurable in **Settings**, with "notify only on failure or reboot", alert deduplication, and `Recovered` notices).
 - **In-App Update Checker & Modern Dark UI**: Sidebar navigation, live KPI cards, draggable panes, server **Groups**, **Test Connection**, **Import SSH Config**, **Check Only**, parallel workers, and **Logs History** with CSV/TXT export and retention cleanup.
 - **Multi-Distribution Support & Pre-flight Checks**: Auto-detect, Ubuntu/Debian (`apt`), Fedora/RHEL/Rocky/Alma (`dnf`), CentOS Legacy (`yum`), Arch (`pacman`), openSUSE/SLES (`zypper`), and Alpine (`apk`), with `/` & `/boot` free-space checks.
 
