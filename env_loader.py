@@ -3,6 +3,7 @@
 from pathlib import Path
 import re
 
+from distros import get_distro
 from models import ServerTarget
 
 
@@ -54,20 +55,21 @@ def parse_env_file(path: Path) -> dict[str, str]:
     return result
 
 
-def normalize_alias_key(alias: str) -> str:
-    """Convert an SSH alias to a SUDO_PASSWORD_<ALIAS> env key."""
+def normalize_alias_key(alias: str, prefix: str = "SUDO_PASSWORD_") -> str:
+    """Convert an SSH alias to an uppercase env key with the given prefix."""
     cleaned = re.sub(r"[^A-Za-z0-9]", "_", alias.strip()).upper()
-    return f"SUDO_PASSWORD_{cleaned}"
+    return f"{prefix}{cleaned}"
 
 
 def load_targets(env_path: Path) -> list[ServerTarget]:
-    """Load deduplicated ServerTarget entries and sudo passwords from .env."""
+    """Load deduplicated ServerTarget entries, sudo passwords, and distros from .env."""
     env = parse_env_file(env_path)
     raw_aliases = env.get("SSH_ALIASES", "")
     if not raw_aliases.strip():
         return []
 
     default_sudo = env.get("SUDO_PASSWORD", "")
+    default_distro = env.get("DISTRO", "").strip() or "auto"
     targets: list[ServerTarget] = []
     seen: set[str] = set()
 
@@ -77,15 +79,25 @@ def load_targets(env_path: Path) -> list[ServerTarget]:
             continue
         seen.add(alias)
 
-        exact_key = f"SUDO_PASSWORD_{alias}"
-        norm_key = normalize_alias_key(alias)
-        if exact_key in env:
-            sudo_password = env[exact_key]
-        elif norm_key in env:
-            sudo_password = env[norm_key]
+        exact_pw_key = f"SUDO_PASSWORD_{alias}"
+        norm_pw_key = normalize_alias_key(alias, "SUDO_PASSWORD_")
+        if exact_pw_key in env:
+            sudo_password = env[exact_pw_key]
+        elif norm_pw_key in env:
+            sudo_password = env[norm_pw_key]
         else:
             sudo_password = default_sudo
 
-        targets.append(ServerTarget(alias=alias, sudo_password=sudo_password))
+        exact_distro_key = f"DISTRO_{alias}"
+        norm_distro_key = normalize_alias_key(alias, "DISTRO_")
+        if exact_distro_key in env and env[exact_distro_key].strip():
+            raw_distro = env[exact_distro_key].strip()
+        elif norm_distro_key in env and env[norm_distro_key].strip():
+            raw_distro = env[norm_distro_key].strip()
+        else:
+            raw_distro = default_distro
+
+        distro = get_distro(raw_distro).key
+        targets.append(ServerTarget(alias=alias, sudo_password=sudo_password, distro=distro))
 
     return targets

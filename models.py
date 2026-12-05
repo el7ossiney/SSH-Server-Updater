@@ -10,6 +10,7 @@ class ServerTarget:
     alias: str
     sudo_password: str = ""
     id: int | None = None
+    distro: str = "auto"
     enabled: bool = True
     notes: str = ""
     last_run_at: str = ""
@@ -31,6 +32,7 @@ class ServerRunResult:
     reboot_packages: list[str] = field(default_factory=list)
     error_message: str = ""
     cancelled: bool = False
+    check_only: bool = False
 
 
 @dataclass

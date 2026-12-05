@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sqlite3
 
+from distros import get_distro
 from env_loader import load_targets
 from models import RunLogEntry, ServerTarget
 from secret_box import protect_secret, unprotect_secret
@@ -16,6 +17,7 @@ CREATE TABLE IF NOT EXISTS servers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     alias TEXT NOT NULL UNIQUE,
     sudo_password_enc BLOB NOT NULL DEFAULT X'',
+    distro TEXT NOT NULL DEFAULT 'auto',
     enabled INTEGER NOT NULL DEFAULT 1,
     notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
@@ -91,14 +93,29 @@ class DatabaseStore:
         with closing(self._connect()) as conn:
             with conn:
                 conn.executescript(SCHEMA_SQL)
+                cols = {
+                    str(row["name"])
+                    for row in conn.execute("PRAGMA table_info(servers)").fetchall()
+                }
+                if "distro" not in cols:
+                    conn.execute(
+                        "ALTER TABLE servers ADD COLUMN distro TEXT NOT NULL DEFAULT 'auto'"
+                    )
 
     @staticmethod
     def _row_to_server(row: sqlite3.Row) -> ServerTarget:
         enc_blob = bytes(row["sudo_password_enc"] or b"")
+        raw_distro = str(row["distro"] or "auto")
+        try:
+            distro_key = get_distro(raw_distro).key
+        except ValueError:
+            distro_key = "auto"
+
         return ServerTarget(
             id=int(row["id"]),
             alias=str(row["alias"]),
             sudo_password=unprotect_secret(enc_blob),
+            distro=distro_key,
             enabled=bool(row["enabled"]),
             notes=str(row["notes"] or ""),
             last_run_at=str(row["last_run_at"] or ""),
@@ -144,22 +161,24 @@ class DatabaseStore:
         sudo_password: str = "",
         enabled: bool = True,
         notes: str = "",
+        distro: str = "auto",
     ) -> int:
         """Insert a new server with DPAPI-encrypted sudo password."""
         clean_alias = alias.strip()
         if not clean_alias:
             raise ValueError("SSH alias is required.")
 
+        distro_key = get_distro(distro).key
         enc_blob = sqlite3.Binary(protect_secret(sudo_password))
         with closing(self._connect()) as conn:
             try:
                 with conn:
                     cur = conn.execute(
                         """
-                        INSERT INTO servers (alias, sudo_password_enc, enabled, notes, created_at)
-                        VALUES (?, ?, ?, ?, ?)
+                        INSERT INTO servers (alias, sudo_password_enc, distro, enabled, notes, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
                         """,
-                        (clean_alias, enc_blob, 1 if enabled else 0, notes.strip(), _now_str()),
+                        (clean_alias, enc_blob, distro_key, 1 if enabled else 0, notes.strip(), _now_str()),
                     )
                     return int(cur.lastrowid)
             except sqlite3.IntegrityError as exc:
@@ -172,12 +191,14 @@ class DatabaseStore:
         sudo_password: str | None,
         enabled: bool,
         notes: str = "",
+        distro: str = "auto",
     ) -> None:
         """Update server fields; preserve existing password if sudo_password is None."""
         clean_alias = alias.strip()
         if not clean_alias:
             raise ValueError("SSH alias is required.")
 
+        distro_key = get_distro(distro).key
         with closing(self._connect()) as conn:
             try:
                 with conn:
@@ -185,20 +206,20 @@ class DatabaseStore:
                         conn.execute(
                             """
                             UPDATE servers
-                            SET alias = ?, enabled = ?, notes = ?
+                            SET alias = ?, distro = ?, enabled = ?, notes = ?
                             WHERE id = ?
                             """,
-                            (clean_alias, 1 if enabled else 0, notes.strip(), server_id),
+                            (clean_alias, distro_key, 1 if enabled else 0, notes.strip(), server_id),
                         )
                     else:
                         enc_blob = sqlite3.Binary(protect_secret(sudo_password))
                         conn.execute(
                             """
                             UPDATE servers
-                            SET alias = ?, sudo_password_enc = ?, enabled = ?, notes = ?
+                            SET alias = ?, sudo_password_enc = ?, distro = ?, enabled = ?, notes = ?
                             WHERE id = ?
                             """,
-                            (clean_alias, enc_blob, 1 if enabled else 0, notes.strip(), server_id),
+                            (clean_alias, enc_blob, distro_key, 1 if enabled else 0, notes.strip(), server_id),
                         )
             except sqlite3.IntegrityError as exc:
                 raise ValueError(f"Server alias '{clean_alias}' already exists.") from exc
@@ -256,7 +277,12 @@ class DatabaseStore:
         imported = 0
         for target in targets:
             try:
-                self.add_server(alias=target.alias, sudo_password=target.sudo_password, enabled=True)
+                self.add_server(
+                    alias=target.alias,
+                    sudo_password=target.sudo_password,
+                    enabled=True,
+                    distro=target.distro,
+                )
                 imported += 1
             except ValueError:
                 continue

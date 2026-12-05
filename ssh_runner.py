@@ -1,42 +1,12 @@
-"""SSH alias runner using Windows OpenSSH CLI for apt update, conditional upgrade, and reboot."""
+"""SSH alias runner using Windows OpenSSH CLI for multi-distro updates and reboot."""
 
 import subprocess
 import sys
 import threading
 from typing import Any, Callable
 
+from distros import build_update_script
 from models import ServerRunResult, ServerTarget
-
-
-REMOTE_UPDATE_SCRIPT = (
-    "set -e; "
-    'echo "__STAGE__:UPDATE"; '
-    "DEBIAN_FRONTEND=noninteractive apt-get update </dev/null; "
-    'UPGRADABLE=$(LC_ALL=C apt-get -s upgrade </dev/null | grep "^Inst " || true); '
-    'if [ -n "$UPGRADABLE" ]; then '
-    'COUNT=$(printf "%s\\n" "$UPGRADABLE" | wc -l | tr -d " "); '
-    'echo "__UPDATES_COUNT__:$COUNT"; '
-    'printf "%s\\n" "$UPGRADABLE"; '
-    'echo "__STAGE__:UPGRADE"; '
-    "DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get upgrade -y "
-    '-o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" </dev/null; '
-    'echo "__UPGRADED__:$COUNT"; '
-    "else "
-    'echo "__UPDATES_COUNT__:0"; '
-    'echo "__NO_UPDATES__"; '
-    "fi; "
-    'echo "__STAGE__:CHECK_REBOOT"; '
-    "if [ -f /var/run/reboot-required ]; then "
-    'echo "__REBOOT_REQUIRED__"; '
-    "if [ -f /var/run/reboot-required.pkgs ]; then "
-    'while IFS= read -r pkg || [ -n "$pkg" ]; do '
-    'if [ -n "$pkg" ]; then echo "__REBOOT_PKG__:$pkg"; fi; '
-    "done < /var/run/reboot-required.pkgs; "
-    "fi; "
-    "else "
-    'echo "__NO_REBOOT__"; '
-    "fi"
-)
 
 SUDO_AUTH_FAILURE_MARKERS = (
     "incorrect password",
@@ -90,7 +60,7 @@ class SshAliasRunner:
         self.ssh_executable = ssh_executable
         self._popen_factory = popen_factory
         self._proc_lock = threading.Lock()
-        self._active_proc: Any = None
+        self._active_procs: dict[int, Any] = {}
 
     def _build_ssh_command(self, alias: str, remote_cmd: str) -> list[str]:
         return [
@@ -162,10 +132,10 @@ class SshAliasRunner:
                     pass
 
     def terminate_active(self) -> None:
-        """Synchronously terminate any active child SSH process."""
+        """Synchronously terminate all active child SSH processes."""
         with self._proc_lock:
-            proc = self._active_proc
-        if proc is not None:
+            procs = list(self._active_procs.values())
+        for proc in procs:
             self._terminate_proc(proc)
 
     def _start_cancel_watcher(self, proc: Any, cancel_event: threading.Event) -> tuple[threading.Event, threading.Thread]:
@@ -188,11 +158,12 @@ class SshAliasRunner:
         on_output: Callable[[str], None],
         on_stage: Callable[[str], None],
         cancel_event: threading.Event,
+        check_only: bool = False,
     ) -> ServerRunResult:
-        """Connect to alias, run apt-get update, conditionally run upgrade, and check reboot."""
+        """Connect to alias, check/install updates, and check reboot status."""
         alias = target.alias.strip()
         if not alias:
-            return ServerRunResult(alias=alias, success=False, error_message="Empty SSH alias.")
+            return ServerRunResult(alias=alias, success=False, error_message="Empty SSH alias.", check_only=check_only)
 
         if cancel_event.is_set():
             return ServerRunResult(
@@ -200,10 +171,12 @@ class SshAliasRunner:
                 success=False,
                 error_message="Operation cancelled.",
                 cancelled=True,
+                check_only=check_only,
             )
 
+        remote_script = build_update_script(target.distro, check_only=check_only)
         remote_cmd = self._wrap_remote_command(
-            REMOTE_UPDATE_SCRIPT,
+            remote_script,
             target.sudo_password,
             shell_wrap=True,
         )
@@ -211,6 +184,8 @@ class SshAliasRunner:
 
         updates_found = 0
         upgraded = False
+        was_check_only = check_only
+        low_disk_info: tuple[str, str] | None = None
         reboot_required = False
         reboot_packages: list[str] = []
         seen_pkgs: set[str] = set()
@@ -220,10 +195,15 @@ class SshAliasRunner:
         try:
             proc = self._spawn(cmd, target.sudo_password)
         except Exception as exc:
-            return ServerRunResult(alias=alias, success=False, error_message=f"Failed to start ssh: {exc}")
+            return ServerRunResult(
+                alias=alias,
+                success=False,
+                error_message=f"Failed to start ssh: {exc}",
+                check_only=check_only,
+            )
 
         with self._proc_lock:
-            self._active_proc = proc
+            self._active_procs[id(proc)] = proc
         done_event, watcher = self._start_cancel_watcher(proc, cancel_event)
         try:
             if proc.stdout is not None:
@@ -235,6 +215,8 @@ class SshAliasRunner:
                     )
                     stripped = line.rstrip("\r\n")
 
+                    if stripped.startswith("__DISTRO__:"):
+                        continue
                     if stripped.startswith("__STAGE__:"):
                         stage = stripped.split(":", 1)[1]
                         if stage == "UPDATE":
@@ -250,8 +232,15 @@ class SshAliasRunner:
                             pass
                     elif stripped == "__NO_UPDATES__":
                         upgraded = False
+                    elif stripped == "__CHECK_ONLY__":
+                        was_check_only = True
+                        upgraded = False
                     elif stripped.startswith("__UPGRADED__:"):
                         upgraded = True
+                    elif stripped.startswith("__LOW_DISK__:"):
+                        parts = stripped.split(":", 2)
+                        if len(parts) == 3:
+                            low_disk_info = (parts[1], parts[2])
                     elif stripped == "__REBOOT_REQUIRED__":
                         reboot_required = True
                     elif stripped.startswith("__REBOOT_PKG__:"):
@@ -274,8 +263,7 @@ class SshAliasRunner:
             exit_code = proc.wait()
         finally:
             with self._proc_lock:
-                if self._active_proc is proc:
-                    self._active_proc = None
+                self._active_procs.pop(id(proc), None)
             done_event.set()
             watcher.join(timeout=0.5)
 
@@ -289,10 +277,15 @@ class SshAliasRunner:
                 reboot_packages=reboot_packages,
                 error_message="Operation cancelled by user.",
                 cancelled=True,
+                check_only=was_check_only,
             )
 
         if exit_code != 0:
-            error_msg = _classify_error("".join(captured_lines), exit_code)
+            if low_disk_info is not None:
+                mount, avail = low_disk_info
+                error_msg = f"Low disk space on {mount} ({avail} free). Upgrade aborted to protect server."
+            else:
+                error_msg = _classify_error("".join(captured_lines), exit_code)
             return ServerRunResult(
                 alias=alias,
                 success=False,
@@ -301,6 +294,7 @@ class SshAliasRunner:
                 reboot_required=reboot_required,
                 reboot_packages=reboot_packages,
                 error_message=error_msg,
+                check_only=was_check_only,
             )
 
         return ServerRunResult(
@@ -310,6 +304,7 @@ class SshAliasRunner:
             upgraded=upgraded,
             reboot_required=reboot_required,
             reboot_packages=reboot_packages,
+            check_only=was_check_only,
         )
 
     def reboot_server(
@@ -333,7 +328,7 @@ class SshAliasRunner:
             return False, f"Failed to start ssh: {exc}"
 
         with self._proc_lock:
-            self._active_proc = proc
+            self._active_procs[id(proc)] = proc
         done_event, watcher = self._start_cancel_watcher(proc, cancel_event)
         try:
             if proc.stdout is not None:
@@ -353,8 +348,7 @@ class SshAliasRunner:
             exit_code = proc.wait()
         finally:
             with self._proc_lock:
-                if self._active_proc is proc:
-                    self._active_proc = None
+                self._active_procs.pop(id(proc), None)
             done_event.set()
             watcher.join(timeout=0.5)
 

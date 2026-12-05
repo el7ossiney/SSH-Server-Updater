@@ -1,0 +1,36 @@
+name: Build & Release Windows EXE
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+      - name: Build standalone executable
+        run: pyinstaller --noconfirm --onefile --windowed --name "SSH-Server-Updater" app.py
+      - name: Upload executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SSH-Server-Updater-windows
+          path: dist/SSH-Server-Updater.exe
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/SSH-Server-Updater.exe
+          generate_release_notes: true

@@ -10,9 +10,11 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from db_store import DatabaseStore
+from distros import DISTROS, build_update_script, get_distro, get_distro_by_label, list_distro_labels
 from env_loader import load_targets, normalize_alias_key, parse_env_file
 from models import RunLogEntry, ServerTarget
 from secret_box import protect_secret, unprotect_secret
+from ssh_config_parser import parse_ssh_config_hosts
 from ssh_runner import SshAliasRunner
 
 
@@ -76,6 +78,8 @@ class TestEnvLoader(unittest.TestCase):
                         "export SSH_ALIASES = web1, prod-db , web1, vps.eu ",
                         'SUDO_PASSWORD="p@ss#word=1,2:3$ \\"quoted\\" \\\\slash\\\\"',
                         "SUDO_PASSWORD_PROD_DB='single # = , $ : keep'",
+                        "DISTRO=debian_ubuntu",
+                        "DISTRO_PROD_DB=rhel_fedora",
                     ]
                 ),
                 encoding="utf-8",
@@ -89,6 +93,7 @@ class TestEnvLoader(unittest.TestCase):
             self.assertEqual(targets[0].sudo_password, 'p@ss#word=1,2:3$ "quoted" \\slash\\')
             self.assertEqual(targets[1].sudo_password, "single # = , $ : keep")
             self.assertEqual(targets[2].sudo_password, 'p@ss#word=1,2:3$ "quoted" \\slash\\')
+            self.assertEqual([t.distro for t in targets], ["debian_ubuntu", "rhel_fedora", "debian_ubuntu"])
 
 
 class TestSshAliasRunner(unittest.TestCase):
@@ -516,6 +521,318 @@ class TestDatabaseStore(unittest.TestCase):
             self.assertIsNotNone(full_entry)
             self.assertEqual(full_entry.output_log, "Hit:1 jammy InRelease\n")
             self.assertIsNone(store.get_log_by_id(999999))
+
+    def test_legacy_db_migrates_distro_column_and_persists_distro(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "legacy.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                """
+                CREATE TABLE servers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    alias TEXT NOT NULL UNIQUE,
+                    sudo_password_enc BLOB NOT NULL DEFAULT X'',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    last_run_at TEXT NOT NULL DEFAULT '',
+                    last_status TEXT NOT NULL DEFAULT '',
+                    last_updates INTEGER NOT NULL DEFAULT 0,
+                    last_reboot_required INTEGER NOT NULL DEFAULT 0,
+                    last_reboot_packages TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO servers (alias, sudo_password_enc, created_at) VALUES (?, ?, ?)",
+                ("legacy-web", sqlite3.Binary(protect_secret("oldpw")), "2026-12-05 17:00:00"),
+            )
+            conn.commit()
+            conn.close()
+
+            store = DatabaseStore(db_path)
+            servers = store.list_servers()
+            self.assertEqual(len(servers), 1)
+            self.assertEqual(servers[0].alias, "legacy-web")
+            self.assertEqual(servers[0].distro, "auto")
+            self.assertEqual(servers[0].sudo_password, "oldpw")
+
+            fedora_id = store.add_server("fedora1", "pw", distro="rhel_fedora")
+            store.update_server(fedora_id, "fedora1", None, True, distro="arch")
+            updated = [s for s in store.list_servers() if s.id == fedora_id][0]
+            self.assertEqual(updated.distro, "arch")
+
+
+class TestDistros(unittest.TestCase):
+    def test_all_distro_scripts_are_single_line_without_single_quotes(self) -> None:
+        labels = list_distro_labels()
+        self.assertEqual(len(labels), len(DISTROS))
+        for spec in DISTROS:
+            script = build_update_script(spec.key)
+            self.assertNotIn("'", script, f"Single quote found in {spec.key}")
+            self.assertNotIn("\n", script, f"Newline found in {spec.key}")
+            for marker in (
+                "__STAGE__:UPDATE",
+                "__STAGE__:UPGRADE",
+                "__STAGE__:CHECK_REBOOT",
+                "__REBOOT_REQUIRED__",
+                "__NO_REBOOT__",
+            ):
+                self.assertIn(marker, script, f"Missing {marker} in {spec.key}")
+            self.assertEqual(get_distro_by_label(spec.label).key, spec.key)
+
+        auto_script = build_update_script("auto")
+        for pm in ("apt-get", "dnf", "yum", "pacman", "zypper", "apk"):
+            self.assertIn(pm, auto_script)
+        self.assertIn("df -Pk", auto_script)
+        self.assertIn("__LOW_DISK__", auto_script)
+
+        # Verify check_only=True scripts omit all upgrade install commands
+        forbidden_upgrade_cmds = (
+            "apt-get upgrade",
+            "dnf upgrade",
+            "yum update",
+            "pacman -Su",
+            "zypper --non-interactive update",
+            "apk upgrade",
+        )
+        for spec in DISTROS:
+            dry_script = build_update_script(spec.key, check_only=True)
+            self.assertNotIn("'", dry_script)
+            self.assertNotIn("\n", dry_script)
+            self.assertIn("__CHECK_ONLY__", dry_script)
+            for forbidden in forbidden_upgrade_cmds:
+                self.assertNotIn(forbidden, dry_script, f"Forbidden '{forbidden}' in dry-run {spec.key}")
+
+        with self.assertRaises(ValueError):
+            get_distro("unknown_os")
+
+    def test_runner_uses_selected_distro_script_and_hides_distro_marker(self) -> None:
+        captured: list[str] = []
+
+        def make_factory(lines: list[bytes]):
+            def factory(cmd, **_kwargs):
+                captured.append(cmd[-1])
+                return FakePopenProcess(lines=lines, exit_code=0)
+
+            return factory
+
+        runner_dnf = SshAliasRunner(
+            popen_factory=make_factory(
+                [
+                    b"__DISTRO__:rhel_fedora\n",
+                    b"__STAGE__:UPDATE\n",
+                    b"__UPDATES_COUNT__:0\n",
+                    b"__NO_UPDATES__\n",
+                    b"__STAGE__:CHECK_REBOOT\n",
+                    b"__NO_REBOOT__\n",
+                ]
+            )
+        )
+        out_dnf: list[str] = []
+        res_dnf = runner_dnf.run_server(
+            target=ServerTarget(alias="rhel1", sudo_password="pw", distro="rhel_fedora"),
+            on_output=out_dnf.append,
+            on_stage=lambda _s: None,
+            cancel_event=threading.Event(),
+        )
+        self.assertTrue(res_dnf.success)
+        self.assertIn("dnf -q check-update", captured[-1])
+        self.assertNotIn("__DISTRO__:", "".join(out_dnf))
+
+        runner_arch = SshAliasRunner(
+            popen_factory=make_factory(
+                [
+                    b"__DISTRO__:arch\n",
+                    b"__STAGE__:UPDATE\n",
+                    b"__UPDATES_COUNT__:0\n",
+                    b"__NO_UPDATES__\n",
+                    b"__STAGE__:CHECK_REBOOT\n",
+                    b"__NO_REBOOT__\n",
+                ]
+            )
+        )
+        res_arch = runner_arch.run_server(
+            target=ServerTarget(alias="arch1", sudo_password="pw", distro="arch"),
+            on_output=lambda _s: None,
+            on_stage=lambda _s: None,
+            cancel_event=threading.Event(),
+        )
+        self.assertTrue(res_arch.success)
+        self.assertIn("pacman -Sy --noconfirm", captured[-1])
+
+    def test_check_only_and_low_disk_and_concurrent_terminate(self) -> None:
+        # 1. Check-only mode reports updates without upgrading
+        proc_dry = FakePopenProcess(
+            lines=[
+                b"__DISTRO__:debian_ubuntu\n",
+                b"__STAGE__:UPDATE\n",
+                b"__UPDATES_COUNT__:3\n",
+                b"Inst curl [7.81] (7.82 Ubuntu)\n",
+                b"__CHECK_ONLY__\n",
+                b"__STAGE__:CHECK_REBOOT\n",
+                b"__NO_REBOOT__\n",
+            ],
+            exit_code=0,
+        )
+        dry_runner = SshAliasRunner(popen_factory=lambda *_a, **_kw: proc_dry)
+        dry_outputs: list[str] = []
+        dry_res = dry_runner.run_server(
+            target=ServerTarget(alias="web1", sudo_password="pw"),
+            on_output=dry_outputs.append,
+            on_stage=lambda _s: None,
+            cancel_event=threading.Event(),
+            check_only=True,
+        )
+        self.assertTrue(dry_res.success)
+        self.assertTrue(dry_res.check_only)
+        self.assertEqual(dry_res.updates_found, 3)
+        self.assertFalse(dry_res.upgraded)
+        self.assertNotIn("__CHECK_ONLY__", "".join(dry_outputs))
+
+        # 2. Low disk abort returns clear error and hides raw marker
+        proc_disk = FakePopenProcess(
+            lines=[
+                b"__STAGE__:UPDATE\n",
+                b"__UPDATES_COUNT__:2\n",
+                b"__LOW_DISK__:/boot:18MB\n",
+            ],
+            exit_code=28,
+        )
+        disk_runner = SshAliasRunner(popen_factory=lambda *_a, **_kw: proc_disk)
+        disk_outputs: list[str] = []
+        disk_res = disk_runner.run_server(
+            target=ServerTarget(alias="web1", sudo_password="pw"),
+            on_output=disk_outputs.append,
+            on_stage=lambda _s: None,
+            cancel_event=threading.Event(),
+        )
+        self.assertFalse(disk_res.success)
+        self.assertIn("Low disk space on /boot (18MB free)", disk_res.error_message)
+        self.assertNotIn("__LOW_DISK__", "".join(disk_outputs))
+
+        # 3. terminate_active terminates multiple concurrent processes
+        started1, started2 = threading.Event(), threading.Event()
+        rel1, rel2 = threading.Event(), threading.Event()
+
+        class ConcurrentProc:
+            def __init__(self, started_ev, release_ev) -> None:
+                self.stdin = FakeStdin()
+                self._started = started_ev
+                self._release = release_ev
+                self.terminated = False
+
+                class _Out:
+                    def __iter__(_self):
+                        yield b"__STAGE__:UPDATE\n"
+                        started_ev.set()
+                        release_ev.wait(timeout=2.0)
+
+                self.stdout = _Out()
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self._release.set()
+
+            def wait(self) -> int:
+                return 0
+
+        p1 = ConcurrentProc(started1, rel1)
+        p2 = ConcurrentProc(started2, rel2)
+        procs = [p1, p2]
+        lock = threading.Lock()
+
+        def concurrent_factory(*_a, **_kw):
+            with lock:
+                return procs.pop(0)
+
+        conc_runner = SshAliasRunner(popen_factory=concurrent_factory)
+        cancel_ev = threading.Event()
+        t1 = threading.Thread(
+            target=lambda: conc_runner.run_server(
+                ServerTarget(alias="s1", sudo_password="pw"),
+                lambda _s: None,
+                lambda _s: None,
+                cancel_ev,
+            ),
+            daemon=True,
+        )
+        t2 = threading.Thread(
+            target=lambda: conc_runner.run_server(
+                ServerTarget(alias="s2", sudo_password="pw"),
+                lambda _s: None,
+                lambda _s: None,
+                cancel_ev,
+            ),
+            daemon=True,
+        )
+        t1.start()
+        t2.start()
+        self.assertTrue(started1.wait(timeout=2.0))
+        self.assertTrue(started2.wait(timeout=2.0))
+
+        cancel_ev.set()
+        conc_runner.terminate_active()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        self.assertTrue(p1.terminated)
+        self.assertTrue(p2.terminated)
+
+
+class TestSshConfigParser(unittest.TestCase):
+    def test_missing_config_returns_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(parse_ssh_config_hosts(Path(tmp) / "missing_config"), [])
+
+    def test_parses_hosts_includes_cycles_and_skips_wildcards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            conf_d = root / "conf.d"
+            conf_d.mkdir()
+            main_cfg = root / "config"
+            sub_cfg = conf_d / "prod.conf"
+
+            # Includes back-reference to main_cfg to verify cycle protection
+            sub_cfg.write_text(
+                "\n".join(
+                    [
+                        "Include ../config",
+                        "Host prod-api prod-db !prod-excluded *.internal",
+                        "  HostName 10.20.30.40",
+                        "  User deploy",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            main_cfg.write_text(
+                "\n".join(
+                    [
+                        "# Main SSH config",
+                        "Include conf.d/*.conf",
+                        "",
+                        "Host web1 # primary web",
+                        "  HostName=192.168.1.10",
+                        "  User ubuntu",
+                        "",
+                        "Host web1",
+                        "  HostName 192.168.1.99",
+                        "",
+                        "Host * ?host !excluded",
+                        "  ServerAliveInterval 60",
+                        "",
+                        "Match host *.example.com",
+                        "  User ignored_match_user",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            hosts = parse_ssh_config_hosts(main_cfg)
+            self.assertEqual([h.alias for h in hosts], ["prod-api", "prod-db", "web1"])
+            self.assertEqual(hosts[0].hostname, "10.20.30.40")
+            self.assertEqual(hosts[0].user, "deploy")
+            self.assertEqual(hosts[2].hostname, "192.168.1.10")
+            self.assertEqual(hosts[2].user, "ubuntu")
 
 
 if __name__ == "__main__":

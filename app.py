@@ -1,20 +1,30 @@
 """Desktop GUI application with SQLite server storage, auto-loop updates, and run logs."""
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
 from datetime import datetime
 from pathlib import Path
 import queue
+import sys
 import threading
 import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 
 from db_store import DatabaseStore
+from distros import get_distro, get_distro_by_label, list_distro_labels
 from models import RunLogEntry, ServerRunResult, ServerTarget
+from ssh_config_parser import SshConfigHost, parse_ssh_config_hosts
 from ssh_runner import SshAliasRunner
 
 
-APP_DIR = Path(__file__).resolve().parent
+def _resolve_app_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+APP_DIR = _resolve_app_dir()
 ENV_PATH = APP_DIR / ".env"
 DB_PATH = APP_DIR / "updater.db"
 
@@ -77,7 +87,7 @@ class ServerDialog(tk.Toplevel):
     ) -> None:
         super().__init__(parent)
         self.existing = existing
-        self.result: tuple[str, str | None, bool, str] | None = None
+        self.result: tuple[str, str | None, bool, str, str] | None = None
 
         self.title("Edit Server" if existing else "Add Server")
         self.configure(bg=BG_PANEL)
@@ -86,6 +96,8 @@ class ServerDialog(tk.Toplevel):
         self.grab_set()
 
         self.var_alias = tk.StringVar(value=existing.alias if existing else "")
+        default_distro_label = get_distro(existing.distro if existing else "auto").label
+        self.var_distro = tk.StringVar(value=default_distro_label)
         self.var_password = tk.StringVar(value="")
         self.var_show_pw = tk.BooleanVar(value=False)
         self.var_clear_pw = tk.BooleanVar(value=False)
@@ -142,6 +154,25 @@ class ServerDialog(tk.Toplevel):
         self.entry_alias = self._make_entry(body, self.var_alias)
         self.entry_alias.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 10))
 
+        tk.Label(
+            body,
+            text="Linux Distribution",
+            bg=BG_PANEL,
+            fg=FG_MUTED,
+            font=FONT_UI,
+            anchor="w",
+        ).grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+
+        self.combo_distro = ttk.Combobox(
+            body,
+            textvariable=self.var_distro,
+            values=list_distro_labels(),
+            state="readonly",
+            width=32,
+            font=FONT_UI,
+        )
+        self.combo_distro.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+
         pw_label = "Sudo Password"
         if self.existing is not None:
             pw_label = "Sudo Password (leave blank to keep existing)"
@@ -152,10 +183,10 @@ class ServerDialog(tk.Toplevel):
             fg=FG_MUTED,
             font=FONT_UI,
             anchor="w",
-        ).grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        ).grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 4))
 
         self.entry_pw = self._make_entry(body, self.var_password, show="•", width=28)
-        self.entry_pw.grid(row=3, column=0, sticky="ew", padx=(0, 8), pady=(0, 6))
+        self.entry_pw.grid(row=5, column=0, sticky="ew", padx=(0, 8), pady=(0, 6))
 
         tk.Checkbutton(
             body,
@@ -168,9 +199,9 @@ class ServerDialog(tk.Toplevel):
             activebackground=BG_PANEL,
             activeforeground=FG_PRIMARY,
             font=FONT_UI,
-        ).grid(row=3, column=1, sticky="w", pady=(0, 6))
+        ).grid(row=5, column=1, sticky="w", pady=(0, 6))
 
-        next_row = 4
+        next_row = 6
         if self.existing is not None:
             tk.Checkbutton(
                 body,
@@ -268,7 +299,235 @@ class ServerDialog(tk.Toplevel):
         else:
             pw_value = self.var_password.get()
 
-        self.result = (alias, pw_value, bool(self.var_enabled.get()), self.var_notes.get().strip())
+        distro_key = get_distro_by_label(self.var_distro.get()).key
+        self.result = (
+            alias,
+            pw_value,
+            bool(self.var_enabled.get()),
+            self.var_notes.get().strip(),
+            distro_key,
+        )
+        self.destroy()
+
+
+class ImportSshConfigDialog(tk.Toplevel):
+    """Modal dialog for importing SSH aliases discovered in ~/.ssh/config."""
+
+    def __init__(
+        self,
+        parent: tk.Tk,
+        discovered: list[SshConfigHost],
+        existing_aliases: set[str],
+    ) -> None:
+        super().__init__(parent)
+        self.discovered = discovered
+        self.existing_aliases = existing_aliases
+        self.result: list[tuple[str, str, str]] | None = None
+
+        self.title("Import from ~/.ssh/config")
+        self.configure(bg=BG_PANEL)
+        self.resizable(True, True)
+        self.minsize(480, 440)
+        self.transient(parent)
+        self.grab_set()
+
+        self.check_vars: list[tuple[str, tk.BooleanVar, bool]] = []
+        self.var_distro = tk.StringVar(value=get_distro("auto").label)
+        self.var_sudo_pw = tk.StringVar(value="")
+        self.var_show_pw = tk.BooleanVar(value=False)
+
+        self._build_dialog()
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+        self.update_idletasks()
+        px = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
+        py = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_height()) // 2
+        self.geometry(f"520x500+{max(0, px)}+{max(0, py)}")
+
+    def _build_dialog(self) -> None:
+        body = tk.Frame(self, bg=BG_PANEL, padx=16, pady=14)
+        body.pack(fill="both", expand=True)
+        body.grid_columnconfigure(0, weight=1)
+        body.grid_rowconfigure(2, weight=1)
+
+        tk.Label(
+            body,
+            text="Select SSH aliases found in ~/.ssh/config:",
+            bg=BG_PANEL,
+            fg=FG_PRIMARY,
+            font=FONT_UI_BOLD,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="ew", pady=(0, 8))
+
+        sel_bar = tk.Frame(body, bg=BG_PANEL)
+        sel_bar.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+
+        tk.Button(
+            sel_bar,
+            text="Select All",
+            command=lambda: self._set_all(True),
+            bg=BG_BUTTON,
+            fg=FG_PRIMARY,
+            activebackground=BG_BUTTON_HOVER,
+            activeforeground=FG_PRIMARY,
+            relief="flat",
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            font=FONT_UI,
+        ).pack(side="left", padx=(0, 6))
+
+        tk.Button(
+            sel_bar,
+            text="Select None",
+            command=lambda: self._set_all(False),
+            bg=BG_BUTTON,
+            fg=FG_PRIMARY,
+            activebackground=BG_BUTTON_HOVER,
+            activeforeground=FG_PRIMARY,
+            relief="flat",
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            font=FONT_UI,
+        ).pack(side="left")
+
+        list_wrap = tk.Frame(body, bg=BG_TERMINAL, highlightthickness=1, highlightbackground=BORDER_COLOR)
+        list_wrap.grid(row=2, column=0, sticky="nsew", pady=(0, 10))
+        list_wrap.grid_rowconfigure(0, weight=1)
+        list_wrap.grid_columnconfigure(0, weight=1)
+
+        canvas = tk.Canvas(list_wrap, bg=BG_TERMINAL, highlightthickness=0, borderwidth=0)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        scroll = tk.Scrollbar(list_wrap, orient="vertical", command=canvas.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        canvas.configure(yscrollcommand=scroll.set)
+
+        inner = tk.Frame(canvas, bg=BG_TERMINAL, padx=8, pady=6)
+        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+
+        for host in self.discovered:
+            already = host.alias in self.existing_aliases
+            var = tk.BooleanVar(value=not already)
+            detail = f"{host.user + '@' if host.user else ''}{host.hostname}" if host.hostname else ""
+            label = f"{host.alias}  ({detail})" if detail else host.alias
+            if already:
+                label = f"{label}  [already saved]"
+            chk = tk.Checkbutton(
+                inner,
+                text=label,
+                variable=var,
+                state="disabled" if already else "normal",
+                bg=BG_TERMINAL,
+                fg=FG_MUTED if already else FG_PRIMARY,
+                disabledforeground="#64748b",
+                selectcolor=BG_ROOT,
+                activebackground=BG_TERMINAL,
+                activeforeground=FG_PRIMARY,
+                anchor="w",
+                font=FONT_UI,
+            )
+            chk.pack(fill="x", anchor="w", pady=2)
+            self.check_vars.append((host.alias, var, already))
+
+        opts = tk.Frame(body, bg=BG_PANEL)
+        opts.grid(row=3, column=0, sticky="ew", pady=(0, 12))
+        opts.grid_columnconfigure(1, weight=1)
+
+        tk.Label(opts, text="Distribution:", bg=BG_PANEL, fg=FG_MUTED, font=FONT_UI).grid(
+            row=0, column=0, sticky="w", padx=(0, 8), pady=4
+        )
+        ttk.Combobox(
+            opts,
+            textvariable=self.var_distro,
+            values=list_distro_labels(),
+            state="readonly",
+            font=FONT_UI,
+        ).grid(row=0, column=1, columnspan=2, sticky="ew", pady=4)
+
+        tk.Label(opts, text="Shared Sudo Password:", bg=BG_PANEL, fg=FG_MUTED, font=FONT_UI).grid(
+            row=1, column=0, sticky="w", padx=(0, 8), pady=4
+        )
+        self.entry_pw = tk.Entry(
+            opts,
+            textvariable=self.var_sudo_pw,
+            show="•",
+            bg=BG_ROOT,
+            fg=FG_PRIMARY,
+            insertbackground=FG_PRIMARY,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BORDER_COLOR,
+            highlightcolor=BG_ACCENT,
+            font=FONT_UI,
+        )
+        self.entry_pw.grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=4)
+
+        tk.Checkbutton(
+            opts,
+            text="Show",
+            variable=self.var_show_pw,
+            command=lambda: self.entry_pw.configure(show="" if self.var_show_pw.get() else "•"),
+            bg=BG_PANEL,
+            fg=FG_MUTED,
+            selectcolor=BG_ROOT,
+            activebackground=BG_PANEL,
+            activeforeground=FG_PRIMARY,
+            font=FONT_UI,
+        ).grid(row=1, column=2, sticky="w", pady=4)
+
+        btn_bar = tk.Frame(body, bg=BG_PANEL)
+        btn_bar.grid(row=4, column=0, sticky="e")
+
+        tk.Button(
+            btn_bar,
+            text="Cancel",
+            command=self.destroy,
+            bg=BG_BUTTON,
+            fg=FG_PRIMARY,
+            activebackground=BG_BUTTON_HOVER,
+            activeforeground=FG_PRIMARY,
+            relief="flat",
+            padx=14,
+            pady=6,
+            cursor="hand2",
+            font=FONT_UI,
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Button(
+            btn_bar,
+            text="Import Selected",
+            command=self._on_import,
+            bg=BG_ACCENT,
+            fg=FG_PRIMARY,
+            activebackground=BG_ACCENT_HOVER,
+            activeforeground=FG_PRIMARY,
+            relief="flat",
+            padx=14,
+            pady=6,
+            cursor="hand2",
+            font=FONT_UI_BOLD,
+        ).pack(side="left")
+
+    def _set_all(self, value: bool) -> None:
+        for _alias, var, already in self.check_vars:
+            if not already:
+                var.set(value)
+
+    def _on_import(self) -> None:
+        distro_key = get_distro_by_label(self.var_distro.get()).key
+        sudo_pw = self.var_sudo_pw.get()
+        selected = [
+            (alias, sudo_pw, distro_key)
+            for alias, var, already in self.check_vars
+            if not already and var.get()
+        ]
+        if not selected:
+            messagebox.showinfo("No Servers Selected", "Select at least one new alias to import.", parent=self)
+            return
+        self.result = selected
         self.destroy()
 
 
@@ -299,6 +558,8 @@ class SshUpdaterApp:
         self._after_id: str | None = None
 
         self.var_history_filter = tk.StringVar(value="All")
+        self.var_parallel = tk.StringVar(value="3")
+        self.active_workers = 1
 
         self._configure_window()
         self._build_ui()
@@ -433,47 +694,87 @@ class SshUpdaterApp:
             anchor="e",
         ).pack(side="right")
 
-        btn_row = tk.Frame(top_card, bg=BG_PANEL)
-        btn_row.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        btn_row1 = tk.Frame(top_card, bg=BG_PANEL)
+        btn_row1.grid(row=1, column=0, sticky="ew", pady=(10, 0))
 
         self.btn_run = self._make_button(
-            btn_row,
+            btn_row1,
             "Run All",
             self._on_run_all,
             bg=BG_ACCENT,
             hover_bg=BG_ACCENT_HOVER,
             padx=14,
-            pady=7,
+            pady=6,
         )
         self.btn_run.pack(side="left", padx=(0, 6))
 
-        self.btn_stop = self._make_button(btn_row, "Stop", self._on_stop, padx=12, pady=7)
+        self.btn_check_only = self._make_button(
+            btn_row1,
+            "Check Only",
+            self._on_check_only,
+            padx=12,
+            pady=6,
+        )
+        self.btn_check_only.pack(side="left", padx=(0, 6))
+
+        self.btn_run_selected = self._make_button(
+            btn_row1,
+            "Run Selected",
+            self._on_run_selected,
+            padx=12,
+            pady=6,
+        )
+        self.btn_run_selected.configure(state="disabled")
+        self.btn_run_selected.pack(side="left", padx=(0, 6))
+
+        self.btn_stop = self._make_button(btn_row1, "Stop", self._on_stop, padx=12, pady=6)
         self.btn_stop.configure(state="disabled")
         self.btn_stop.pack(side="left", padx=(0, 14))
 
-        self.btn_add = self._make_button(btn_row, "Add Server", self._on_add_server, padx=12, pady=7)
+        tk.Label(btn_row1, text="Parallel:", bg=BG_PANEL, fg=FG_MUTED, font=FONT_UI).pack(
+            side="left", padx=(0, 6)
+        )
+        self.combo_parallel = ttk.Combobox(
+            btn_row1,
+            textvariable=self.var_parallel,
+            values=("1", "2", "3", "5"),
+            state="readonly",
+            width=4,
+            font=FONT_UI,
+        )
+        self.combo_parallel.pack(side="left")
+
+        self.btn_clear = self._make_button(btn_row1, "Clear Log", self._on_clear_log, padx=12, pady=6)
+        self.btn_clear.pack(side="right")
+
+        btn_row2 = tk.Frame(top_card, bg=BG_PANEL)
+        btn_row2.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+
+        self.btn_import_ssh = self._make_button(
+            btn_row2, "Import SSH Config", self._on_import_ssh_config, padx=12, pady=6
+        )
+        self.btn_import_ssh.pack(side="left", padx=(0, 6))
+
+        self.btn_add = self._make_button(btn_row2, "Add Server", self._on_add_server, padx=12, pady=6)
         self.btn_add.pack(side="left", padx=(0, 6))
 
-        self.btn_edit = self._make_button(btn_row, "Edit Server", self._on_edit_server, padx=12, pady=7)
+        self.btn_edit = self._make_button(btn_row2, "Edit Server", self._on_edit_server, padx=12, pady=6)
         self.btn_edit.pack(side="left", padx=(0, 6))
 
-        self.btn_delete = self._make_button(btn_row, "Delete Server", self._on_delete_server, padx=12, pady=7)
-        self.btn_delete.pack(side="left", padx=(0, 14))
+        self.btn_delete = self._make_button(btn_row2, "Delete Server", self._on_delete_server, padx=12, pady=6)
+        self.btn_delete.pack(side="left")
 
         self.btn_reboot = self._make_button(
-            btn_row,
+            btn_row2,
             "Reboot Selected",
             self._on_reboot_selected,
             bg=BG_DANGER,
             hover_bg=BG_DANGER_HOVER,
             padx=12,
-            pady=7,
+            pady=6,
         )
         self.btn_reboot.configure(state="disabled")
-        self.btn_reboot.pack(side="left")
-
-        self.btn_clear = self._make_button(btn_row, "Clear Log", self._on_clear_log, padx=12, pady=7)
-        self.btn_clear.pack(side="right")
+        self.btn_reboot.pack(side="right")
 
         self.status_banner = tk.Label(
             top_card,
@@ -487,7 +788,7 @@ class SshUpdaterApp:
             justify="left",
             wraplength=980,
         )
-        self.status_banner.grid(row=2, column=0, sticky="ew", pady=(10, 0))
+        self.status_banner.grid(row=3, column=0, sticky="ew", pady=(10, 0))
 
         # Tabbed Workspace
         self.notebook = ttk.Notebook(container, style="Dark.TNotebook")
@@ -530,7 +831,7 @@ class SshUpdaterApp:
         tree_wrap.grid_rowconfigure(0, weight=1)
         tree_wrap.grid_columnconfigure(0, weight=1)
 
-        cols = ("alias", "enabled", "status", "updates", "reboot", "last_run")
+        cols = ("alias", "distro", "enabled", "status", "updates", "reboot", "last_run")
         self.tree = ttk.Treeview(
             tree_wrap,
             columns=cols,
@@ -539,18 +840,20 @@ class SshUpdaterApp:
             selectmode="browse",
         )
         self.tree.heading("alias", text="Alias", anchor="w")
+        self.tree.heading("distro", text="Distro", anchor="w")
         self.tree.heading("enabled", text="Enabled", anchor="center")
         self.tree.heading("status", text="Status", anchor="w")
         self.tree.heading("updates", text="Updates", anchor="w")
         self.tree.heading("reboot", text="Reboot Required", anchor="w")
         self.tree.heading("last_run", text="Last Run", anchor="w")
 
-        self.tree.column("alias", width=150, minwidth=110, stretch=False)
-        self.tree.column("enabled", width=75, minwidth=65, anchor="center", stretch=False)
-        self.tree.column("status", width=230, minwidth=160, stretch=True)
-        self.tree.column("updates", width=130, minwidth=100, stretch=False)
-        self.tree.column("reboot", width=240, minwidth=160, stretch=True)
-        self.tree.column("last_run", width=155, minwidth=130, stretch=False)
+        self.tree.column("alias", width=140, minwidth=100, stretch=False)
+        self.tree.column("distro", width=115, minwidth=90, stretch=False)
+        self.tree.column("enabled", width=70, minwidth=60, anchor="center", stretch=False)
+        self.tree.column("status", width=215, minwidth=150, stretch=True)
+        self.tree.column("updates", width=120, minwidth=95, stretch=False)
+        self.tree.column("reboot", width=215, minwidth=150, stretch=True)
+        self.tree.column("last_run", width=150, minwidth=125, stretch=False)
 
         self._configure_tree_tags(self.tree)
         self.tree.grid(row=0, column=0, sticky="nsew")
@@ -748,6 +1051,7 @@ class SshUpdaterApp:
         tree.tag_configure("running", foreground=FG_INFO)
         tree.tag_configure("uptodate", foreground=FG_SUCCESS)
         tree.tag_configure("upgraded", foreground="#34d399")
+        tree.tag_configure("updates", foreground=FG_WARNING)
         tree.tag_configure("reboot", foreground=FG_WARNING, background="#451a03")
         tree.tag_configure("error", foreground=FG_ERROR, background="#450a0a")
         tree.tag_configure("cancelled", foreground="#fdba74")
@@ -759,9 +1063,14 @@ class SshUpdaterApp:
         self.row_by_alias.clear()
 
         for srv in self.servers:
+            distro_label = get_distro(srv.distro).short_label
             enabled_label = "Yes" if srv.enabled else "No"
             if srv.last_status:
-                status_text = srv.last_status
+                status_text = (
+                    "Updates available (check only)"
+                    if srv.last_status == "updates_available"
+                    else srv.last_status
+                )
                 updates_text = str(srv.last_updates)
                 if srv.last_reboot_required:
                     pkgs = ", ".join(srv.last_reboot_packages)
@@ -773,6 +1082,9 @@ class SshUpdaterApp:
                 elif srv.last_status == "cancelled":
                     reboot_text = "-"
                     tag = "cancelled"
+                elif srv.last_status == "updates_available":
+                    reboot_text = "No"
+                    tag = "updates"
                 elif srv.last_status == "upgraded":
                     reboot_text = "No"
                     tag = "upgraded"
@@ -790,6 +1102,7 @@ class SshUpdaterApp:
                 tk.END,
                 values=(
                     srv.alias,
+                    distro_label,
                     enabled_label,
                     status_text,
                     updates_text,
@@ -844,6 +1157,9 @@ class SshUpdaterApp:
             elif entry.upgraded:
                 reboot_text = "No"
                 tag = "upgraded"
+            elif entry.status == "updates_available":
+                reboot_text = "No"
+                tag = "updates"
             else:
                 reboot_text = "No"
                 tag = "uptodate"
@@ -922,16 +1238,24 @@ class SshUpdaterApp:
     def _refresh_buttons(self) -> None:
         if self.is_running:
             self.btn_run.configure(state="disabled")
+            self.btn_check_only.configure(state="disabled")
+            self.btn_run_selected.configure(state="disabled")
             self.btn_stop.configure(state="normal")
+            self.combo_parallel.configure(state="disabled")
+            self.btn_import_ssh.configure(state="disabled")
             self.btn_add.configure(state="disabled")
             self.btn_edit.configure(state="disabled")
             self.btn_delete.configure(state="disabled")
             self.btn_reboot.configure(state="disabled")
         else:
             self.btn_run.configure(state="normal")
+            self.btn_check_only.configure(state="normal")
             self.btn_stop.configure(state="disabled")
+            self.combo_parallel.configure(state="readonly")
+            self.btn_import_ssh.configure(state="normal")
             self.btn_add.configure(state="normal")
             selected = self._selected_server()
+            self.btn_run_selected.configure(state="normal" if selected else "disabled")
             self.btn_edit.configure(state="normal" if selected else "disabled")
             self.btn_delete.configure(state="normal" if selected else "disabled")
             can_reboot = bool(
@@ -943,6 +1267,34 @@ class SshUpdaterApp:
             )
             self.btn_reboot.configure(state="normal" if can_reboot else "disabled")
 
+    def _on_import_ssh_config(self) -> None:
+        if self.is_running:
+            return
+        discovered = parse_ssh_config_hosts()
+        if not discovered:
+            messagebox.showinfo(
+                "No Hosts Found",
+                "No concrete Host aliases were found in ~/.ssh/config.",
+            )
+            return
+
+        existing_aliases = {s.alias for s in self.servers}
+        dlg = ImportSshConfigDialog(self.root, discovered=discovered, existing_aliases=existing_aliases)
+        self.root.wait_window(dlg)
+        if not dlg.result:
+            return
+
+        added = 0
+        for alias, sudo_pw, distro_key in dlg.result:
+            try:
+                self.db.add_server(alias=alias, sudo_password=sudo_pw, enabled=True, distro=distro_key)
+                added += 1
+            except ValueError:
+                continue
+        self._reload_servers_table()
+        if added > 0:
+            self._append_log(f"[IMPORT] Added {added} server(s) from ~/.ssh/config.\n", "info")
+
     def _on_add_server(self) -> None:
         if self.is_running:
             return
@@ -950,9 +1302,15 @@ class SshUpdaterApp:
         self.root.wait_window(dlg)
         if dlg.result is None:
             return
-        alias, pw, enabled, notes = dlg.result
+        alias, pw, enabled, notes, distro_key = dlg.result
         try:
-            self.db.add_server(alias=alias, sudo_password=pw or "", enabled=enabled, notes=notes)
+            self.db.add_server(
+                alias=alias,
+                sudo_password=pw or "",
+                enabled=enabled,
+                notes=notes,
+                distro=distro_key,
+            )
             self._reload_servers_table()
         except Exception as exc:
             messagebox.showerror("Cannot Add Server", str(exc))
@@ -967,7 +1325,7 @@ class SshUpdaterApp:
         self.root.wait_window(dlg)
         if dlg.result is None:
             return
-        alias, pw, enabled, notes = dlg.result
+        alias, pw, enabled, notes, distro_key = dlg.result
         try:
             self.db.update_server(
                 server_id=selected.id,
@@ -975,6 +1333,7 @@ class SshUpdaterApp:
                 sudo_password=pw,
                 enabled=enabled,
                 notes=notes,
+                distro=distro_key,
             )
             self._reload_servers_table()
         except Exception as exc:
@@ -994,100 +1353,151 @@ class SshUpdaterApp:
     def _on_run_all(self) -> None:
         if self.is_running:
             return
-
         enabled_targets = self.db.list_servers(only_enabled=True)
         if not enabled_targets:
             self._set_banner(
-                "No enabled servers found in SQLite. Click 'Add Server' or enable a server.",
+                "No enabled servers found in SQLite. Click 'Add Server' or 'Import SSH Config'.",
                 BG_WARNING,
                 FG_WARNING,
             )
             self._append_log("\n[INFO] No enabled servers to run.\n", "warning")
             return
+        self._start_batch(enabled_targets, check_only=False)
 
+    def _on_check_only(self) -> None:
+        if self.is_running:
+            return
+        enabled_targets = self.db.list_servers(only_enabled=True)
+        if not enabled_targets:
+            self._set_banner(
+                "No enabled servers found in SQLite. Click 'Add Server' or 'Import SSH Config'.",
+                BG_WARNING,
+                FG_WARNING,
+            )
+            self._append_log("\n[INFO] No enabled servers to check.\n", "warning")
+            return
+        self._start_batch(enabled_targets, check_only=True)
+
+    def _on_run_selected(self) -> None:
+        if self.is_running:
+            return
+        selected = self._selected_server()
+        if selected is None:
+            return
+        self._start_batch([selected], check_only=False)
+
+    def _start_batch(self, targets: list[ServerTarget], check_only: bool = False) -> None:
         self.run_results.clear()
         self._reload_servers_table()
         self.cancel_event.clear()
         self.is_running = True
+
+        total = len(targets)
+        try:
+            requested_workers = int(self.var_parallel.get() or "3")
+        except ValueError:
+            requested_workers = 3
+        workers = 1 if total <= 1 else max(1, min(requested_workers, total))
+        self.active_workers = workers
         self._refresh_buttons()
 
-        total = len(enabled_targets)
         batch_id = datetime.now().strftime("%Y%m%d-%H%M%S")
-        self._set_banner(f"Starting update loop for {total} server(s)...", BG_INFO_BANNER, FG_INFO)
-        self._append_log(f"\n=== Starting batch {batch_id} for {total} server(s) ===\n", "info")
+        mode_label = "check-only" if check_only else "update"
+        self._set_banner(
+            f"Starting {mode_label} for {total} server(s) (parallel={workers})...",
+            BG_INFO_BANNER,
+            FG_INFO,
+        )
+        self._append_log(
+            f"\n=== Starting {mode_label} batch {batch_id} for {total} server(s) (workers={workers}) ===\n",
+            "info",
+        )
 
-        def worker() -> None:
-            for idx, target in enumerate(enabled_targets):
-                if self.cancel_event.is_set():
-                    break
+        def run_one(idx: int, target: ServerTarget) -> None:
+            if self.cancel_event.is_set():
+                return
 
-                started_at = _now_str()
-                t0 = time.monotonic()
-                server_lines: list[str] = []
+            started_at = _now_str()
+            t0 = time.monotonic()
+            server_lines: list[str] = []
 
-                self.ui_queue.put(("log", f"\n--- [{idx + 1}/{total}] {target.alias} ---\n", "info"))
+            self.ui_queue.put(("log", f"\n--- [{idx + 1}/{total}] {target.alias} ---\n", "info"))
 
-                def on_output(line: str, buf=server_lines, secret=target.sudo_password) -> None:
-                    clean_line = _scrub_secret(line, secret)
-                    buf.append(clean_line)
-                    self.ui_queue.put(("log", clean_line, "normal"))
-
-                result = self.runner.run_server(
-                    target=target,
-                    on_output=on_output,
-                    on_stage=lambda stage, i=idx, a=target.alias: self.ui_queue.put(
-                        ("server_stage", i, a, total, stage)
-                    ),
-                    cancel_event=self.cancel_event,
-                )
-
-                finished_at = _now_str()
-                duration_sec = round(time.monotonic() - t0, 2)
-
-                if result.cancelled:
-                    db_status = "cancelled"
-                elif not result.success:
-                    db_status = "error"
-                elif result.upgraded:
-                    db_status = "upgraded"
+            def on_output(line: str, buf=server_lines, secret=target.sudo_password, alias=target.alias) -> None:
+                clean_line = _scrub_secret(line, secret)
+                buf.append(clean_line)
+                if workers > 1 and clean_line.strip():
+                    ui_line = f"[{alias}] {clean_line}"
                 else:
-                    db_status = "up_to_date"
+                    ui_line = clean_line
+                self.ui_queue.put(("log", ui_line, "normal"))
 
-                output_log = _scrub_secret("".join(server_lines), target.sudo_password)
-                self.db.record_run(
-                    RunLogEntry(
-                        alias=target.alias,
-                        action="update",
-                        batch_id=batch_id,
-                        started_at=started_at,
-                        finished_at=finished_at,
-                        duration_sec=duration_sec,
-                        status=db_status,
-                        success=result.success,
-                        updates_found=result.updates_found,
-                        upgraded=result.upgraded,
-                        reboot_required=result.reboot_required,
-                        reboot_packages=list(result.reboot_packages),
-                        error_message=_scrub_secret(result.error_message, target.sudo_password),
-                        output_log=output_log,
-                    )
-                )
-                self.db.update_server_last_run(
+            result = self.runner.run_server(
+                target=target,
+                on_output=on_output,
+                on_stage=lambda stage, i=idx, a=target.alias: self.ui_queue.put(
+                    ("server_stage", i, a, total, stage)
+                ),
+                cancel_event=self.cancel_event,
+                check_only=check_only,
+            )
+
+            finished_at = _now_str()
+            duration_sec = round(time.monotonic() - t0, 2)
+
+            if result.cancelled:
+                db_status = "cancelled"
+            elif not result.success:
+                db_status = "error"
+            elif check_only:
+                db_status = "updates_available" if result.updates_found > 0 else "up_to_date"
+            elif result.upgraded:
+                db_status = "upgraded"
+            else:
+                db_status = "up_to_date"
+
+            output_log = _scrub_secret("".join(server_lines), target.sudo_password)
+            self.db.record_run(
+                RunLogEntry(
                     alias=target.alias,
+                    action="check" if check_only else "update",
+                    batch_id=batch_id,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    duration_sec=duration_sec,
                     status=db_status,
+                    success=result.success,
                     updates_found=result.updates_found,
+                    upgraded=result.upgraded,
                     reboot_required=result.reboot_required,
                     reboot_packages=list(result.reboot_packages),
-                    finished_at=finished_at,
+                    error_message=_scrub_secret(result.error_message, target.sudo_password),
+                    output_log=output_log,
                 )
+            )
+            self.db.update_server_last_run(
+                alias=target.alias,
+                status=db_status,
+                updates_found=result.updates_found,
+                reboot_required=result.reboot_required,
+                reboot_packages=list(result.reboot_packages),
+                finished_at=finished_at,
+            )
 
-                self.ui_queue.put(("server_done", result, finished_at))
-                if result.cancelled or self.cancel_event.is_set():
-                    break
+            self.ui_queue.put(("server_done", result, finished_at))
 
-            self.ui_queue.put(("all_done", self.cancel_event.is_set()))
+        def coordinator() -> None:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(run_one, idx, target) for idx, target in enumerate(targets)]
+                for fut in as_completed(futures):
+                    try:
+                        fut.result()
+                    except Exception as exc:
+                        self.ui_queue.put(("log", f"\n[INTERNAL ERROR] {exc}\n", "error"))
 
-        self.worker_thread = threading.Thread(target=worker, daemon=True)
+            self.ui_queue.put(("all_done", self.cancel_event.is_set(), check_only, total))
+
+        self.worker_thread = threading.Thread(target=coordinator, daemon=True)
         self.worker_thread.start()
 
     def _on_stop(self) -> None:
@@ -1167,30 +1577,40 @@ class SshUpdaterApp:
     def _handle_server_stage(self, idx: int, alias: str, total: int, stage: str) -> None:
         stage_labels = {
             "connecting": "Connecting...",
-            "updating": "Running apt-get update...",
-            "upgrading": "Running apt-get upgrade...",
+            "updating": "Checking for updates...",
+            "upgrading": "Installing updates...",
             "checking_reboot": "Checking reboot status...",
         }
         label = stage_labels.get(stage, stage)
-        self._set_banner(f"Running {idx + 1}/{total}: {alias} — {label}", BG_INFO_BANNER, FG_INFO)
+        if self.active_workers > 1:
+            self._set_banner(
+                f"Running {total} server(s) (parallel={self.active_workers}) — {alias}: {label}",
+                BG_INFO_BANNER,
+                FG_INFO,
+            )
+        else:
+            self._set_banner(f"Running {idx + 1}/{total}: {alias} — {label}", BG_INFO_BANNER, FG_INFO)
         row_id = self.row_by_alias.get(alias)
         if row_id:
             current = self.tree.item(row_id, "values")
             self.tree.item(
                 row_id,
-                values=(current[0], current[1], label, current[3], current[4], current[5]),
+                values=(current[0], current[1], current[2], label, current[4], current[5], current[6]),
                 tags=("running",),
             )
 
     def _handle_server_done(self, result: ServerRunResult, finished_at: str) -> None:
         self.run_results[result.alias] = result
         row_id = self.row_by_alias.get(result.alias)
+        current_vals = self.tree.item(row_id, "values") if row_id else None
+        distro_label = str(current_vals[1]) if current_vals else "Auto"
+        enabled_label = str(current_vals[2]) if current_vals else "Yes"
 
         if result.cancelled:
             if row_id:
                 self.tree.item(
                     row_id,
-                    values=(result.alias, "Yes", "Cancelled", "-", "-", finished_at),
+                    values=(result.alias, distro_label, enabled_label, "Cancelled", "-", "-", finished_at),
                     tags=("cancelled",),
                 )
             self._append_log(f"[{result.alias}] Cancelled.\n", "warning")
@@ -1201,19 +1621,33 @@ class SshUpdaterApp:
             if row_id:
                 self.tree.item(
                     row_id,
-                    values=(result.alias, "Yes", f"Failed: {result.error_message}", "-", "-", finished_at),
+                    values=(
+                        result.alias,
+                        distro_label,
+                        enabled_label,
+                        f"Failed: {result.error_message}",
+                        "-",
+                        "-",
+                        finished_at,
+                    ),
                     tags=("error",),
                 )
             self._append_log(f"[{result.alias}] ERROR: {result.error_message}\n", "error")
             self._refresh_history_tab()
             return
 
-        if result.upgraded:
+        if result.check_only and result.updates_found > 0:
+            status_text = "Updates available (check only)"
+            updates_text = f"{result.updates_found} available"
+            base_tag = "updates"
+        elif result.upgraded:
             status_text = "Upgraded"
             updates_text = f"{result.updates_found} upgraded"
+            base_tag = "upgraded"
         else:
             status_text = "Up to date (skipped upgrade)"
             updates_text = "0 (skipped)"
+            base_tag = "uptodate"
 
         if result.reboot_required:
             pkgs = ", ".join(result.reboot_packages)
@@ -1225,21 +1659,30 @@ class SshUpdaterApp:
             )
         else:
             reboot_text = "No"
-            tag = "upgraded" if result.upgraded else "uptodate"
-            self._append_log(f"[{result.alias}] {status_text} — No reboot required.\n", "success")
+            tag = base_tag
+            log_tag = "warning" if base_tag == "updates" else "success"
+            self._append_log(f"[{result.alias}] {status_text} — No reboot required.\n", log_tag)
 
         if row_id:
             self.tree.item(
                 row_id,
-                values=(result.alias, "Yes", status_text, updates_text, reboot_text, finished_at),
+                values=(
+                    result.alias,
+                    distro_label,
+                    enabled_label,
+                    status_text,
+                    updates_text,
+                    reboot_text,
+                    finished_at,
+                ),
                 tags=(tag,),
             )
         self._refresh_history_tab()
 
-    def _handle_all_done(self, cancelled: bool) -> None:
+    def _handle_all_done(self, cancelled: bool, check_only: bool, total: int) -> None:
         self.is_running = False
-        total = sum(1 for s in self.servers if s.enabled)
         upgraded = sum(1 for r in self.run_results.values() if r.success and r.upgraded)
+        with_updates = sum(1 for r in self.run_results.values() if r.success and r.updates_found > 0)
         reboots = sum(1 for r in self.run_results.values() if r.success and r.reboot_required)
         failed = sum(1 for r in self.run_results.values() if not r.success and not r.cancelled)
 
@@ -1250,10 +1693,14 @@ class SshUpdaterApp:
                 FG_WARNING,
             )
         else:
-            summary = f"All done: {total} checked | {upgraded} upgraded | {reboots} needs reboot | {failed} failed"
+            if check_only:
+                summary = f"Check complete: {total} checked | {with_updates} with updates | {reboots} needs reboot | {failed} failed"
+            else:
+                summary = f"All done: {total} checked | {upgraded} upgraded | {reboots} needs reboot | {failed} failed"
+
             if failed > 0:
                 self._set_banner(summary, BG_ERROR, FG_ERROR)
-            elif reboots > 0:
+            elif reboots > 0 or (check_only and with_updates > 0):
                 self._set_banner(summary, BG_WARNING, FG_WARNING)
             else:
                 self._set_banner(summary, BG_SUCCESS, FG_SUCCESS)
@@ -1269,15 +1716,15 @@ class SshUpdaterApp:
         if row_id:
             vals = list(self.tree.item(row_id, "values"))
             if ok:
-                vals[2] = "Reboot initiated"
-                vals[4] = "No"
-                vals[5] = finished_at
+                vals[3] = "Reboot initiated"
+                vals[5] = "No"
+                vals[6] = finished_at
                 self.tree.item(row_id, values=tuple(vals), tags=("uptodate",))
                 if alias in self.run_results:
                     self.run_results[alias].reboot_required = False
             else:
-                vals[2] = f"Reboot failed: {msg}"
-                vals[5] = finished_at
+                vals[3] = f"Reboot failed: {msg}"
+                vals[6] = finished_at
                 self.tree.item(row_id, values=tuple(vals), tags=("error",))
 
         if ok:
@@ -1303,7 +1750,7 @@ class SshUpdaterApp:
                 elif kind == "server_done":
                     self._handle_server_done(item[1], item[2])
                 elif kind == "all_done":
-                    self._handle_all_done(item[1])
+                    self._handle_all_done(item[1], item[2], item[3])
                 elif kind == "reboot_done":
                     self._handle_reboot_done(item[1], item[2], item[3], item[4])
         except queue.Empty:
