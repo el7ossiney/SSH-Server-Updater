@@ -75,6 +75,7 @@ from ssh_updater.infrastructure.update_checker import (
     parse_sha256sums,
     parse_version,
 )
+from ssh_updater.ui.app import _format_fleet_preview
 
 _ORIG_PROTECT = db_store_module.protect_secret
 _ORIG_UNPROTECT = db_store_module.unprotect_secret
@@ -2161,6 +2162,34 @@ class TestV30Features(unittest.TestCase):
                 )
             self.assertEqual(code_override, 0)
             self.assertTrue(html_out.exists())
+
+    def test_fleet_preview_skips_table_headers(self) -> None:
+        df_two = "Filesystem      Size  Used Avail Use% Mounted on\n/dev/sda1        50G   20G   28G  42% /"
+        self.assertEqual(
+            _format_fleet_preview(df_two),
+            "/dev/sda1        50G   20G   28G  42% /",
+        )
+
+        df_multi = df_two + "\n/dev/sda2       488M  120M  343M  26% /boot"
+        self.assertEqual(
+            _format_fleet_preview(df_multi),
+            "/dev/sda1        50G   20G   28G  42% / (+1 more)",
+        )
+
+        free_out = (
+            "               total        used        free      shared  buff/cache   available\n"
+            "Mem:           7.7Gi       2.1Gi       3.2Gi       120Mi       2.4Gi       5.3Gi"
+        )
+        self.assertEqual(
+            _format_fleet_preview(free_out),
+            "Mem:           7.7Gi       2.1Gi       3.2Gi       120Mi       2.4Gi       5.3Gi",
+        )
+
+        self.assertEqual(
+            _format_fleet_preview(" 18:45:01 up 12 days,  4:10,  1 user,  load average: 0.12, 0.08, 0.02\n"),
+            "18:45:01 up 12 days,  4:10,  1 user,  load average: 0.12, 0.08, 0.02",
+        )
+        self.assertEqual(_format_fleet_preview("", "Connection timed out"), "Connection timed out")
 
 
 if __name__ == "__main__":

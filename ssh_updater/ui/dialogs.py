@@ -303,7 +303,7 @@ class ServerDialog(tk.Toplevel):
 
         tk.Checkbutton(
             body,
-            text="Enabled (include in auto-loop on startup)",
+            text="Enabled (include in Run All / Group & scheduled runs)",
             variable=self.var_enabled,
             bg=BG_SURFACE,
             fg=FG_PRIMARY,

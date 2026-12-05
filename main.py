@@ -10,5 +10,5 @@ from ssh_updater.ui.app import create_app
 if __name__ == "__main__":
     if "--headless" in sys.argv[1:]:
         raise SystemExit(run_cli(sys.argv[1:]))
-    app_root = create_app(auto_start=True)
+    app_root = create_app(auto_start=False, check_updates=True)
     app_root.mainloop()

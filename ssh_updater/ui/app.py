@@ -97,15 +97,48 @@ def _now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+_FLEET_HEADER_PREFIXES = (
+    "filesystem",
+    "total ",
+    "unit ",
+    "container id",
+    "pid ",
+    "user ",
+    "name ",
+    "proto ",
+    "repo id",
+    "active internet",
+)
+
+
+def _format_fleet_preview(output: str, error_message: str = "") -> str:
+    """Return a concise single-line preview, skipping tabular header lines when data follows."""
+    lines = [ln.strip() for ln in (output or "").splitlines() if ln.strip()]
+    if not lines:
+        text = (error_message or "").strip()
+    else:
+        first_norm = " ".join(lines[0].lower().split())
+        if len(lines) >= 2 and first_norm.startswith(_FLEET_HEADER_PREFIXES):
+            text = lines[1]
+            if len(lines) > 2:
+                text = f"{text} (+{len(lines) - 2} more)"
+        else:
+            text = lines[0]
+    if len(text) > 120:
+        return text[:117] + "..."
+    return text
+
+
 class SshUpdaterApp:
     """Main Tkinter controller for v2.0.0 cross-platform SSH Server Updater."""
 
     def __init__(
         self,
         root: tk.Tk,
-        auto_start: bool = True,
+        auto_start: bool = False,
         env_path: Path = ENV_PATH,
         db_path: Path = DB_PATH,
+        check_updates: bool = False,
     ) -> None:
         self.root = root
         self.env_path = Path(env_path)
@@ -166,10 +199,10 @@ class SshUpdaterApp:
         self._switch_view("dashboard")
         self._poll_queue()
 
-        if auto_start:
+        if check_updates:
             self._start_update_check()
-            if any(s.enabled for s in self.servers):
-                self.root.after(250, self._on_run_all)
+        if auto_start and any(s.enabled for s in self.servers):
+            self.root.after(250, self._on_run_all)
 
     def _configure_window(self) -> None:
         self.root.title(f"SSH Server Updater  v{APP_VERSION}")
@@ -895,7 +928,7 @@ class SshUpdaterApp:
         tk.Label(r2, text="Command:", bg=BG_SURFACE, fg=FG_MUTED, font=FONT_SMALL).grid(
             row=0, column=0, padx=(0, 8)
         )
-        self.entry_fleet_cmd = make_entry(r2, self.var_fleet_cmd, width=48)
+        self.entry_fleet_cmd = make_entry(r2, self.var_fleet_cmd, width=24)
         self.entry_fleet_cmd.grid(row=0, column=1, sticky="ew", ipady=4, padx=(0, 10))
         self.entry_fleet_cmd.bind("<Return>", lambda _e: self._on_run_fleet_command())
 
@@ -985,6 +1018,14 @@ class SshUpdaterApp:
             padx=10,
             pady=3,
         ).pack(side="right")
+        make_button(
+            ohdr,
+            "Show All",
+            self._show_all_fleet_outputs,
+            variant="ghost",
+            padx=10,
+            pady=3,
+        ).pack(side="right", padx=(0, 6))
 
         out_wrap = tk.Frame(out_card, bg=BG_TERMINAL, highlightthickness=1, highlightbackground=BORDER)
         out_wrap.grid(row=1, column=0, sticky="nsew")
@@ -2346,8 +2387,7 @@ class SshUpdaterApp:
 
     def _handle_fleet_item_done(self, res: FleetCommandResult) -> None:
         self.fleet_results[res.alias] = res
-        first_line = next((ln.strip() for ln in res.output.splitlines() if ln.strip()), res.error_message)
-        preview = (first_line[:120] + "...") if len(first_line) > 120 else first_line
+        preview = _format_fleet_preview(res.output, res.error_message)
         status = "OK" if res.success else ("Cancelled" if res.cancelled else "Failed")
         tag = "uptodate" if res.success else ("cancelled" if res.cancelled else "error")
         if self.fleet_tree.exists(res.alias):
@@ -2356,6 +2396,26 @@ class SshUpdaterApp:
                 values=(res.alias, status, str(res.exit_code), f"{res.duration_sec:.1f}s", preview or "-"),
                 tags=(tag,),
             )
+
+    def _show_all_fleet_outputs(self) -> None:
+        if not self.fleet_results:
+            return
+        ordered_aliases = [iid for iid in self.fleet_tree.get_children() if iid in self.fleet_results]
+        for alias in self.fleet_results:
+            if alias not in ordered_aliases:
+                ordered_aliases.append(alias)
+        sections: list[str] = []
+        for alias in ordered_aliases:
+            res = self.fleet_results[alias]
+            hdr = f"=== {alias} (exit={res.exit_code}, {res.duration_sec:.2f}s) ==="
+            body = (res.output or "").strip()
+            if res.error_message:
+                body = f"Error: {res.error_message}\n{body}".strip()
+            sections.append(f"{hdr}\n{body or '(no output)'}")
+        self.fleet_output_text.configure(state="normal")
+        self.fleet_output_text.delete("1.0", tk.END)
+        self.fleet_output_text.insert("1.0", "\n\n".join(sections))
+        self.fleet_output_text.configure(state="disabled")
 
     def _handle_fleet_all_done(self, results: list[FleetCommandResult], total: int) -> None:
         self.is_running = False
@@ -2366,6 +2426,7 @@ class SshUpdaterApp:
             self._set_banner(summary, BG_WARNING, FG_WARNING, ACCENT_WARNING)
         else:
             self._set_banner(summary, BG_SUCCESS, FG_SUCCESS, ACCENT_SUCCESS)
+        self._show_all_fleet_outputs()
         self._refresh_buttons()
 
     def _on_select_fleet_row(self, _event=None) -> None:
@@ -2607,21 +2668,28 @@ class SshUpdaterApp:
 
 
 def create_app(
-    auto_start: bool = True,
+    auto_start: bool = False,
     env_path: Path | None = None,
     db_path: Path | None = None,
+    check_updates: bool = False,
 ) -> tk.Tk:
     """Create and configure the Tkinter root window."""
     enable_dpi_awareness()
     root = tk.Tk()
     resolved_env = ENV_PATH if env_path is None else env_path
     resolved_db = DB_PATH if db_path is None else db_path
-    root._app = SshUpdaterApp(root, auto_start=auto_start, env_path=resolved_env, db_path=resolved_db)
+    root._app = SshUpdaterApp(
+        root,
+        auto_start=auto_start,
+        env_path=resolved_env,
+        db_path=resolved_db,
+        check_updates=check_updates,
+    )
     return root
 
 
 if __name__ == "__main__":
     if "--headless" in sys.argv[1:]:
         raise SystemExit(run_cli(sys.argv[1:]))
-    app_root = create_app(auto_start=True)
+    app_root = create_app(auto_start=False, check_updates=True)
     app_root.mainloop()
