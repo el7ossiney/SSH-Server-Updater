@@ -18,54 +18,13 @@ from ssh_updater.domain.models import (
     ServerRunResult,
     ServerTarget,
 )
-
-
-SUDO_AUTH_FAILURE_MARKERS = (
-    "incorrect password",
-    "password is required",
-    "a password is required",
-    "authentication failure",
-    "sorry, try again",
+from ssh_updater.infrastructure.ssh_parsers import (
+    UpdateStreamParser,
+    classify_error,
+    is_ssh_or_sudo_auth_error,
+    parse_health_snapshot_output,
+    scrub_secret,
 )
-
-
-def scrub_secret(text: str, secret: str) -> str:
-    """Replace any accidental occurrences of secret inside output text."""
-    if secret and secret in text:
-        return text.replace(secret, "***")
-    return text
-
-
-def _classify_error(output_text: str, exit_code: int) -> str:
-    lowered = output_text.lower()
-    if any(marker in lowered for marker in SUDO_AUTH_FAILURE_MARKERS):
-        return "Sudo authentication failed. Check stored sudo password."
-    if "could not resolve hostname" in lowered:
-        return "SSH error: Could not resolve hostname for alias."
-    if "connection timed out" in lowered:
-        return "SSH error: Connection timed out."
-    if "connection refused" in lowered:
-        return "SSH error: Connection refused."
-    if "permission denied" in lowered:
-        return "SSH error: Permission denied (check ~/.ssh/config or SSH keys)."
-    if "host key verification failed" in lowered:
-        return "SSH error: Host key verification failed."
-    return f"Command failed with exit code {exit_code}."
-
-
-def _is_ssh_or_sudo_auth_error(output_text: str) -> bool:
-    lowered = output_text.lower()
-    return any(
-        marker in lowered
-        for marker in (
-            *SUDO_AUTH_FAILURE_MARKERS,
-            "could not resolve hostname",
-            "connection timed out",
-            "connection refused",
-            "permission denied",
-            "host key verification failed",
-        )
-    )
 
 
 class SshAliasRunner:
@@ -251,81 +210,12 @@ class SshAliasRunner:
         remote_cmd = self._wrap_remote_command(remote_script, target.sudo_password, shell_wrap=True)
         cmd = self._build_ssh_command(alias, remote_cmd)
 
-        state = {
-            "updates_found": 0,
-            "upgraded": False,
-            "was_check_only": check_only,
-            "low_disk_info": None,
-            "reboot_required": False,
-            "capturing_packages": False,
-        }
-        reboot_packages: list[str] = []
-        updated_packages: list[str] = []
-        seen_pkgs: set[str] = set()
+        parser = UpdateStreamParser(check_only=check_only, on_stage=on_stage)
         captured_lines: list[str] = []
 
         def handle_line(line: str) -> None:
-            stripped = line.rstrip("\r\n")
-            if stripped.startswith("__DISTRO__:"):
+            if parser.feed(line):
                 return
-            if stripped.startswith("__STAGE__:"):
-                state["capturing_packages"] = False
-                stage_map = {
-                    "UPDATE": "updating",
-                    "UPGRADE": "upgrading",
-                    "CHECK_REBOOT": "checking_reboot",
-                }
-                mapped = stage_map.get(stripped.split(":", 1)[1])
-                if mapped:
-                    on_stage(mapped)
-                return
-            if stripped.startswith("__UPDATES_COUNT__:"):
-                try:
-                    cnt = int(stripped.split(":", 1)[1].strip())
-                    state["updates_found"] = cnt
-                    state["capturing_packages"] = cnt > 0
-                except ValueError:
-                    pass
-                return
-            if stripped == "__NO_UPDATES__":
-                state["capturing_packages"] = False
-                state["upgraded"] = False
-                return
-            if stripped == "__CHECK_ONLY__":
-                state["capturing_packages"] = False
-                state["was_check_only"] = True
-                state["upgraded"] = False
-                return
-            if stripped.startswith("__UPGRADED__:"):
-                state["capturing_packages"] = False
-                state["upgraded"] = True
-                return
-            if stripped.startswith("__LOW_DISK__:"):
-                state["capturing_packages"] = False
-                parts = stripped.split(":", 2)
-                if len(parts) == 3:
-                    state["low_disk_info"] = (parts[1], parts[2])
-                return
-            if stripped == "__REBOOT_REQUIRED__":
-                state["capturing_packages"] = False
-                state["reboot_required"] = True
-                return
-            if stripped.startswith("__REBOOT_PKG__:"):
-                pkg = stripped.split(":", 1)[1].strip()
-                if pkg and pkg not in seen_pkgs:
-                    seen_pkgs.add(pkg)
-                    reboot_packages.append(pkg)
-                return
-            if stripped == "__NO_REBOOT__":
-                state["capturing_packages"] = False
-                state["reboot_required"] = False
-                return
-
-            if state["capturing_packages"]:
-                pkg_line = stripped.strip()
-                if pkg_line and len(updated_packages) < 200:
-                    updated_packages.append(pkg_line)
-
             captured_lines.append(line)
             on_output(line)
 
@@ -338,45 +228,45 @@ class SshAliasRunner:
                 success=False,
                 error_message=f"Failed to start ssh: {exc}",
                 check_only=check_only,
-                packages=updated_packages,
+                packages=parser.updated_packages,
             )
 
         if cancel_event.is_set():
             return ServerRunResult(
                 alias=alias,
                 success=False,
-                updates_found=int(state["updates_found"]),
-                upgraded=bool(state["upgraded"]),
-                reboot_required=bool(state["reboot_required"]),
-                reboot_packages=reboot_packages,
+                updates_found=parser.updates_found,
+                upgraded=parser.upgraded,
+                reboot_required=parser.reboot_required,
+                reboot_packages=parser.reboot_packages,
                 error_message="Operation cancelled by user.",
                 cancelled=True,
-                check_only=bool(state["was_check_only"]),
-                packages=updated_packages,
+                check_only=parser.was_check_only,
+                packages=parser.updated_packages,
             )
 
         if exit_code != 0:
-            low_disk = state["low_disk_info"]
+            low_disk = parser.low_disk_info
             if low_disk is not None:
                 mount, avail = low_disk
                 error_msg = f"Low disk space on {mount} ({avail} free). Upgrade aborted to protect server."
             else:
-                error_msg = _classify_error("".join(captured_lines), exit_code)
+                error_msg = classify_error("".join(captured_lines), exit_code)
             return ServerRunResult(
                 alias=alias,
                 success=False,
-                updates_found=int(state["updates_found"]),
-                upgraded=bool(state["upgraded"]),
-                reboot_required=bool(state["reboot_required"]),
-                reboot_packages=reboot_packages,
+                updates_found=parser.updates_found,
+                upgraded=parser.upgraded,
+                reboot_required=parser.reboot_required,
+                reboot_packages=parser.reboot_packages,
                 error_message=error_msg,
-                check_only=bool(state["was_check_only"]),
-                packages=updated_packages,
+                check_only=parser.was_check_only,
+                packages=parser.updated_packages,
             )
 
         health_ok: bool | None = None
         health_message = ""
-        if not state["was_check_only"] and state["upgraded"] and target.health_check_cmd.strip():
+        if not parser.was_check_only and parser.upgraded and target.health_check_cmd.strip():
             on_stage("health_check")
             on_output(f"\nRunning health check: {target.health_check_cmd.strip()}\n")
             health_ok, health_message = self.run_health_check(target, on_output, cancel_event)
@@ -384,29 +274,29 @@ class SshAliasRunner:
                 return ServerRunResult(
                     alias=alias,
                     success=False,
-                    updates_found=int(state["updates_found"]),
-                    upgraded=bool(state["upgraded"]),
-                    reboot_required=bool(state["reboot_required"]),
-                    reboot_packages=reboot_packages,
+                    updates_found=parser.updates_found,
+                    upgraded=parser.upgraded,
+                    reboot_required=parser.reboot_required,
+                    reboot_packages=parser.reboot_packages,
                     error_message=health_message,
                     cancelled=cancel_event.is_set(),
-                    check_only=bool(state["was_check_only"]),
+                    check_only=parser.was_check_only,
                     health_ok=False,
                     health_message=health_message,
-                    packages=updated_packages,
+                    packages=parser.updated_packages,
                 )
 
         return ServerRunResult(
             alias=alias,
             success=True,
-            updates_found=int(state["updates_found"]),
-            upgraded=bool(state["upgraded"]),
-            reboot_required=bool(state["reboot_required"]),
-            reboot_packages=reboot_packages,
-            check_only=bool(state["was_check_only"]),
+            updates_found=parser.updates_found,
+            upgraded=parser.upgraded,
+            reboot_required=parser.reboot_required,
+            reboot_packages=parser.reboot_packages,
+            check_only=parser.was_check_only,
             health_ok=health_ok,
             health_message=health_message,
-            packages=updated_packages,
+            packages=parser.updated_packages,
         )
 
     def _run_hook_command(
@@ -532,8 +422,8 @@ class SshAliasRunner:
             return False, "Reboot cancelled."
 
         combined = "".join(captured_lines)
-        if _is_ssh_or_sudo_auth_error(combined):
-            return False, _classify_error(combined, exit_code)
+        if is_ssh_or_sudo_auth_error(combined):
+            return False, classify_error(combined, exit_code)
         if exit_code in (0, 255):
             return True, f"Reboot initiated on {alias}."
         return False, f"Reboot failed with exit code {exit_code}."
@@ -576,7 +466,7 @@ class SshAliasRunner:
         if cancel_event.is_set():
             return False, "Connection test cancelled.", ""
         if exit_code != 0:
-            return False, _classify_error("".join(captured_lines), exit_code), ""
+            return False, classify_error("".join(captured_lines), exit_code), ""
 
         os_part = probe["os"] or "Linux"
         distro_part = probe["distro"] or "unknown"
@@ -650,7 +540,7 @@ class SshAliasRunner:
                 success=False,
                 exit_code=exit_code,
                 output=output_text,
-                error_message=_classify_error(output_text, exit_code),
+                error_message=classify_error(output_text, exit_code),
                 duration_sec=duration,
             )
 
@@ -699,37 +589,11 @@ class SshAliasRunner:
                 alias=alias, success=False, error_message=f"Failed to start ssh: {exc}", checked_at=checked_at
             )
 
-        if cancel_event.is_set():
-            return ServerHealthSnapshot(
-                alias=alias, success=False, error_message="Scan cancelled.", checked_at=checked_at
-            )
-        if exit_code != 0:
-            return ServerHealthSnapshot(
-                alias=alias,
-                success=False,
-                error_message=_classify_error("".join(captured_lines), exit_code),
-                checked_at=checked_at,
-            )
-
-        try:
-            disk_pct = int(data.get("__HEALTH_DISK_PCT__", "-1"))
-        except ValueError:
-            disk_pct = -1
-        try:
-            mem_pct = int(data.get("__HEALTH_MEM_PCT__", "-1"))
-        except ValueError:
-            mem_pct = -1
-
-        return ServerHealthSnapshot(
+        return parse_health_snapshot_output(
             alias=alias,
-            success=True,
-            os_name=data.get("__HEALTH_OS__", "Linux"),
-            kernel=data.get("__HEALTH_KERNEL__", ""),
-            uptime=data.get("__HEALTH_UPTIME__", ""),
-            disk_used_pct=disk_pct,
-            disk_free=data.get("__HEALTH_DISK_FREE__", ""),
-            mem_used_pct=mem_pct,
-            mem_summary=data.get("__HEALTH_MEM_SUM__", ""),
-            load_avg=data.get("__HEALTH_LOAD__", ""),
+            data=data,
+            captured_output="".join(captured_lines),
+            exit_code=exit_code,
             checked_at=checked_at,
+            cancelled=cancel_event.is_set(),
         )

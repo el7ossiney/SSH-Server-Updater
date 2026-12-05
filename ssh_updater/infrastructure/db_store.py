@@ -1,7 +1,6 @@
 """SQLite store for SSH server targets (DPAPI-encrypted secrets) and run logs."""
 
 from contextlib import closing
-import csv
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
@@ -9,75 +8,14 @@ import sqlite3
 
 from ssh_updater.domain.distros import get_distro, parse_exclude_packages
 from ssh_updater.domain.models import CommandSnippet, RunLogEntry, ServerTarget
+from ssh_updater.infrastructure.db_schema import SCHEMA_SQL, init_schema
 from ssh_updater.infrastructure.env_loader import load_targets
-from ssh_updater.infrastructure.report_html import export_logs_html as render_logs_html
+from ssh_updater.infrastructure.log_exporters import (
+    export_logs_csv as write_logs_csv,
+    export_logs_html as write_logs_html,
+    export_logs_txt as write_logs_txt,
+)
 from ssh_updater.infrastructure.secret_box import protect_secret, unprotect_secret
-
-
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS servers (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    alias TEXT NOT NULL UNIQUE,
-    sudo_password_enc BLOB NOT NULL DEFAULT X'',
-    distro TEXT NOT NULL DEFAULT 'auto',
-    group_name TEXT NOT NULL DEFAULT 'General',
-    autoremove INTEGER NOT NULL DEFAULT 0,
-    security_only INTEGER NOT NULL DEFAULT 0,
-    health_check_cmd TEXT NOT NULL DEFAULT '',
-    pre_update_cmd TEXT NOT NULL DEFAULT '',
-    exclude_packages TEXT NOT NULL DEFAULT '',
-    enabled INTEGER NOT NULL DEFAULT 1,
-    notes TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    last_run_at TEXT NOT NULL DEFAULT '',
-    last_status TEXT NOT NULL DEFAULT '',
-    last_updates INTEGER NOT NULL DEFAULT 0,
-    last_reboot_required INTEGER NOT NULL DEFAULT 0,
-    last_reboot_packages TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS run_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    batch_id TEXT NOT NULL,
-    alias TEXT NOT NULL,
-    action TEXT NOT NULL,
-    started_at TEXT NOT NULL,
-    finished_at TEXT NOT NULL,
-    duration_sec REAL NOT NULL,
-    status TEXT NOT NULL,
-    success INTEGER NOT NULL,
-    updates_found INTEGER NOT NULL DEFAULT 0,
-    upgraded INTEGER NOT NULL DEFAULT 0,
-    reboot_required INTEGER NOT NULL DEFAULT 0,
-    reboot_packages TEXT NOT NULL DEFAULT '',
-    packages TEXT NOT NULL DEFAULT '',
-    error_message TEXT NOT NULL DEFAULT '',
-    output_log TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS groups (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS app_settings (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL DEFAULT '',
-    secret_enc BLOB NOT NULL DEFAULT X''
-);
-
-CREATE TABLE IF NOT EXISTS command_snippets (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    command TEXT NOT NULL,
-    use_sudo INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_run_logs_alias_id ON run_logs (alias, id DESC);
-CREATE INDEX IF NOT EXISTS idx_run_logs_started_at ON run_logs (started_at DESC);
-"""
 
 
 def _now_str() -> str:
@@ -120,74 +58,7 @@ class DatabaseStore:
 
     def _init_schema(self) -> None:
         with closing(self._connect()) as conn:
-            with conn:
-                conn.executescript(SCHEMA_SQL)
-                cols = {
-                    str(row["name"])
-                    for row in conn.execute("PRAGMA table_info(servers)").fetchall()
-                }
-                if "distro" not in cols:
-                    conn.execute(
-                        "ALTER TABLE servers ADD COLUMN distro TEXT NOT NULL DEFAULT 'auto'"
-                    )
-                if "group_name" not in cols:
-                    conn.execute(
-                        "ALTER TABLE servers ADD COLUMN group_name TEXT NOT NULL DEFAULT 'General'"
-                    )
-                if "autoremove" not in cols:
-                    conn.execute(
-                        "ALTER TABLE servers ADD COLUMN autoremove INTEGER NOT NULL DEFAULT 0"
-                    )
-                if "security_only" not in cols:
-                    conn.execute(
-                        "ALTER TABLE servers ADD COLUMN security_only INTEGER NOT NULL DEFAULT 0"
-                    )
-                if "health_check_cmd" not in cols:
-                    conn.execute(
-                        "ALTER TABLE servers ADD COLUMN health_check_cmd TEXT NOT NULL DEFAULT ''"
-                    )
-                if "pre_update_cmd" not in cols:
-                    conn.execute(
-                        "ALTER TABLE servers ADD COLUMN pre_update_cmd TEXT NOT NULL DEFAULT ''"
-                    )
-                if "exclude_packages" not in cols:
-                    conn.execute(
-                        "ALTER TABLE servers ADD COLUMN exclude_packages TEXT NOT NULL DEFAULT ''"
-                    )
-                log_cols = {
-                    str(row["name"])
-                    for row in conn.execute("PRAGMA table_info(run_logs)").fetchall()
-                }
-                if "packages" not in log_cols:
-                    conn.execute(
-                        "ALTER TABLE run_logs ADD COLUMN packages TEXT NOT NULL DEFAULT ''"
-                    )
-                now = _now_str()
-                conn.execute(
-                    "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?, ?)",
-                    ("General", now),
-                )
-                existing_groups = conn.execute(
-                    "SELECT DISTINCT group_name FROM servers WHERE TRIM(group_name) <> ''"
-                ).fetchall()
-                for row in existing_groups:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?, ?)",
-                        (str(row["group_name"]).strip(), now),
-                    )
-                snip_count = conn.execute("SELECT COUNT(*) AS cnt FROM command_snippets").fetchone()
-                if snip_count and int(snip_count["cnt"]) == 0:
-                    defaults = (
-                        ("Uptime & Load", "uptime", 0),
-                        ("Disk Usage", "df -h / /boot 2>/dev/null || df -h /", 0),
-                        ("Memory Usage", "free -h", 0),
-                        ("Failed Systemd Units", "systemctl --failed --no-pager", 0),
-                    )
-                    for name, cmd, use_sudo in defaults:
-                        conn.execute(
-                            "INSERT OR IGNORE INTO command_snippets (name, command, use_sudo, created_at) VALUES (?, ?, ?, ?)",
-                            (name, cmd, use_sudo, now),
-                        )
+            init_schema(conn, _now_str())
 
     @staticmethod
     def _row_to_server(row: sqlite3.Row) -> ServerTarget:
@@ -670,50 +541,7 @@ class DatabaseStore:
     ) -> int:
         """Export run logs to a UTF-8 CSV file and return the exported row count."""
         entries = self._query_full_logs(alias=alias, limit=limit)
-        out = Path(dest_path)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with out.open("w", encoding="utf-8-sig", newline="") as handle:
-            writer = csv.writer(handle)
-            writer.writerow(
-                [
-                    "id",
-                    "batch_id",
-                    "alias",
-                    "action",
-                    "started_at",
-                    "finished_at",
-                    "duration_sec",
-                    "status",
-                    "success",
-                    "updates_found",
-                    "upgraded",
-                    "reboot_required",
-                    "reboot_packages",
-                    "error_message",
-                    "output_log",
-                ]
-            )
-            for e in entries:
-                writer.writerow(
-                    [
-                        e.id,
-                        e.batch_id,
-                        e.alias,
-                        e.action,
-                        e.started_at,
-                        e.finished_at,
-                        e.duration_sec,
-                        e.status,
-                        int(e.success),
-                        e.updates_found,
-                        int(e.upgraded),
-                        int(e.reboot_required),
-                        ", ".join(e.reboot_packages),
-                        e.error_message,
-                        e.output_log,
-                    ]
-                )
-        return len(entries)
+        return write_logs_csv(entries, dest_path)
 
     def export_logs_txt(
         self,
@@ -721,25 +549,9 @@ class DatabaseStore:
         alias: str | None = None,
         limit: int = 1000,
     ) -> int:
-        """Export run logs to a human-readable UTF-8 text report."""
+        """Export run log entries to a human-readable UTF-8 text report."""
         entries = self._query_full_logs(alias=alias, limit=limit)
-        out = Path(dest_path)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        blocks: list[str] = []
-        for e in entries:
-            header = [
-                f"=== Run #{e.id} | {e.alias} | {e.action.upper()} | {e.status} ===",
-                f"Started: {e.started_at} | Finished: {e.finished_at} | Duration: {e.duration_sec:.2f}s",
-                f"Updates: {e.updates_found} | Reboot Required: {'YES' if e.reboot_required else 'No'}",
-            ]
-            if e.reboot_packages:
-                header.append(f"Reboot Packages: {', '.join(e.reboot_packages)}")
-            if e.error_message:
-                header.append(f"Error: {e.error_message}")
-            header.append(e.output_log.rstrip() if e.output_log else "(no output)")
-            blocks.append("\n".join(header))
-        out.write_text("\n\n".join(blocks) + ("\n" if blocks else ""), encoding="utf-8")
-        return len(entries)
+        return write_logs_txt(entries, dest_path)
 
     def get_setting(self, key: str, default: str = "") -> str:
         """Read a plain setting value from app_settings."""
@@ -784,7 +596,7 @@ class DatabaseStore:
     ) -> int:
         """Export run logs to a self-contained HTML5 report and return the row count."""
         entries = self._query_full_logs(alias=alias, limit=limit)
-        return render_logs_html(entries, dest_path)
+        return write_logs_html(entries, dest_path)
 
     def list_snippets(self) -> list[CommandSnippet]:
         """Return saved Fleet Console command snippets ordered by name."""

@@ -10,6 +10,7 @@ import subprocess
 import sys
 from typing import Any, Callable
 from urllib.parse import urlparse
+import urllib.error
 import urllib.request
 
 
@@ -74,19 +75,33 @@ def check_latest_release_info(
     repo: str = DEFAULT_REPO,
     platform: str | None = None,
     opener: Callable[..., Any] = urllib.request.urlopen,
+    etag_cache: dict[str, str] | None = None,
 ) -> ReleaseInfo | None:
     """Return ReleaseInfo if a newer GitHub release exists, else None."""
     api_url = f"https://api.github.com/repos/{repo}/releases/latest"
-    req = urllib.request.Request(
-        api_url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "SSH-Server-Updater",
-        },
-    )
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "SSH-Server-Updater",
+    }
+    if etag_cache and etag_cache.get("etag"):
+        headers["If-None-Match"] = etag_cache["etag"]
+
+    req = urllib.request.Request(api_url, headers=headers)
     try:
         with opener(req, timeout=5) as resp:
+            if etag_cache is not None:
+                resp_headers = getattr(resp, "headers", None)
+                if resp_headers is not None and hasattr(resp_headers, "get"):
+                    etag_val = resp_headers.get("ETag") or resp_headers.get("etag")
+                    if etag_val:
+                        etag_cache["etag"] = str(etag_val).strip()
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.close()
+        except Exception:
+            pass
+        return None
     except Exception:
         return None
 
