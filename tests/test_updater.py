@@ -596,7 +596,7 @@ class TestDatabaseStore(unittest.TestCase):
             )
             conn.execute(
                 "INSERT INTO servers (alias, sudo_password_enc, created_at) VALUES (?, ?, ?)",
-                ("legacy-web", sqlite3.Binary(protect_secret("oldpw")), "2026-12-05 17:00:00"),
+                ("legacy-web", sqlite3.Binary(db_store_module.protect_secret("oldpw")), "2026-12-05 17:00:00"),
             )
             conn.commit()
             conn.close()
@@ -932,7 +932,7 @@ class TestV11Features(unittest.TestCase):
             )
             conn.execute(
                 "INSERT INTO servers (alias, sudo_password_enc, distro, created_at) VALUES (?, ?, ?, ?)",
-                ("old-box", sqlite3.Binary(protect_secret("pw")), "debian_ubuntu", "2026-12-05 17:00:00"),
+                ("old-box", sqlite3.Binary(db_store_module.protect_secret("pw")), "debian_ubuntu", "2026-12-05 17:00:00"),
             )
             conn.commit()
             conn.close()
