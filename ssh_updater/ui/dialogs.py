@@ -3,11 +3,19 @@
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 
-from db_store import DatabaseStore
-from distros import get_distro, get_distro_by_label, list_distro_labels
-from models import ServerTarget
-from ssh_config_parser import SshConfigHost
-from theme import (
+from ssh_updater.infrastructure.db_store import DatabaseStore
+from ssh_updater.domain.distros import get_distro, get_distro_by_label, list_distro_labels
+from ssh_updater.domain.models import ServerTarget
+from ssh_updater.infrastructure.notifier import (
+    WEBHOOK_TYPES,
+    NotificationConfig,
+    load_notification_config,
+    save_notification_config,
+    send_desktop_notification,
+    send_webhook,
+)
+from ssh_updater.infrastructure.ssh_config_parser import SshConfigHost
+from ssh_updater.ui.theme import (
     BG_CANVAS,
     BG_RAIL,
     BG_SURFACE,
@@ -38,7 +46,7 @@ class ServerDialog(tk.Toplevel):
     ) -> None:
         super().__init__(parent)
         self.existing = existing
-        self.result: tuple[str, str | None, bool, str, str, str, bool] | None = None
+        self.result: tuple[str, str | None, bool, str, str, str, bool, bool, str] | None = None
 
         self.title("Edit Server" if existing else "Add Server")
         self.configure(bg=BG_SURFACE)
@@ -61,6 +69,8 @@ class ServerDialog(tk.Toplevel):
         self.var_show_pw = tk.BooleanVar(value=False)
         self.var_clear_pw = tk.BooleanVar(value=False)
         self.var_autoremove = tk.BooleanVar(value=existing.autoremove if existing else False)
+        self.var_security_only = tk.BooleanVar(value=existing.security_only if existing else False)
+        self.var_health_cmd = tk.StringVar(value=existing.health_check_cmd if existing else "")
         self.var_enabled = tk.BooleanVar(value=existing.enabled if existing else True)
         self.var_notes = tk.StringVar(value=existing.notes if existing else "")
 
@@ -182,6 +192,33 @@ class ServerDialog(tk.Toplevel):
         self.entry_notes.grid(row=next_row, column=0, columnspan=2, sticky="ew", ipady=4, pady=(0, 10))
         next_row += 1
 
+        tk.Label(
+            body,
+            text="Post-Update Health Check (optional, e.g. systemctl is-active nginx)",
+            bg=BG_SURFACE,
+            fg=FG_MUTED,
+            font=FONT_SMALL,
+            anchor="w",
+        ).grid(row=next_row, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        next_row += 1
+
+        self.entry_health = make_entry(body, self.var_health_cmd, width=38)
+        self.entry_health.grid(row=next_row, column=0, columnspan=2, sticky="ew", ipady=4, pady=(0, 10))
+        next_row += 1
+
+        tk.Checkbutton(
+            body,
+            text="Security updates only (where supported)",
+            variable=self.var_security_only,
+            bg=BG_SURFACE,
+            fg=FG_PRIMARY,
+            selectcolor=BG_CANVAS,
+            activebackground=BG_SURFACE,
+            activeforeground=FG_PRIMARY,
+            font=FONT_UI,
+        ).grid(row=next_row, column=0, columnspan=2, sticky="w", pady=(0, 4))
+        next_row += 1
+
         tk.Checkbutton(
             body,
             text="Auto-remove unused packages after upgrade (autoremove)",
@@ -250,6 +287,8 @@ class ServerDialog(tk.Toplevel):
             distro_key,
             group_name,
             bool(self.var_autoremove.get()),
+            bool(self.var_security_only.get()),
+            self.var_health_cmd.get().strip(),
         )
         self.destroy()
 
@@ -600,3 +639,178 @@ class ManageGroupsDialog(tk.Toplevel):
             self._refresh_list()
         except Exception as exc:
             messagebox.showerror("Cannot Delete Group", str(exc), parent=self)
+
+
+class SettingsDialog(tk.Toplevel):
+    """Modal dialog for configuring desktop notifications and HTTPS webhooks."""
+
+    def __init__(self, parent: tk.Tk, db: DatabaseStore) -> None:
+        super().__init__(parent)
+        self.db = db
+        self.saved = False
+
+        cfg = load_notification_config(db)
+        self.var_desktop = tk.BooleanVar(value=cfg.desktop_enabled)
+        self.var_webhook_type = tk.StringVar(value=cfg.webhook_type)
+        self.var_webhook_url = tk.StringVar(value=cfg.webhook_url)
+        self.var_show_url = tk.BooleanVar(value=False)
+        self.var_chat_id = tk.StringVar(value=cfg.telegram_chat_id)
+        self.var_only_alert = tk.BooleanVar(value=cfg.only_on_alert)
+
+        self.title("Notification Settings")
+        self.configure(bg=BG_SURFACE)
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        self._build_dialog()
+        self._sync_fields()
+        apply_dark_titlebar(self)
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+        self.update_idletasks()
+        px = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
+        py = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_height()) // 2
+        self.geometry(f"+{max(0, px)}+{max(0, py)}")
+
+    def _build_dialog(self) -> None:
+        body = tk.Frame(self, bg=BG_SURFACE, padx=22, pady=18)
+        body.pack(fill="both", expand=True)
+        body.grid_columnconfigure(0, weight=1)
+
+        tk.Label(
+            body,
+            text="Notifications & Alerts",
+            bg=BG_SURFACE,
+            fg=FG_PRIMARY,
+            font=FONT_SECTION,
+            anchor="w",
+        ).grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+
+        tk.Checkbutton(
+            body,
+            text="Show OS desktop notification when batch finishes",
+            variable=self.var_desktop,
+            bg=BG_SURFACE,
+            fg=FG_PRIMARY,
+            selectcolor=BG_CANVAS,
+            activebackground=BG_SURFACE,
+            activeforeground=FG_PRIMARY,
+            font=FONT_UI,
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+        tk.Checkbutton(
+            body,
+            text="Notify only on failures or reboot required",
+            variable=self.var_only_alert,
+            bg=BG_SURFACE,
+            fg=FG_PRIMARY,
+            selectcolor=BG_CANVAS,
+            activebackground=BG_SURFACE,
+            activeforeground=FG_PRIMARY,
+            font=FONT_UI,
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(0, 12))
+
+        tk.Label(body, text="Webhook Provider", bg=BG_SURFACE, fg=FG_MUTED, font=FONT_SMALL, anchor="w").grid(
+            row=3, column=0, columnspan=2, sticky="ew", pady=(0, 4)
+        )
+        self.combo_type = ttk.Combobox(
+            body,
+            textvariable=self.var_webhook_type,
+            values=list(WEBHOOK_TYPES),
+            state="readonly",
+            style="Modern.TCombobox",
+            width=36,
+        )
+        self.combo_type.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        self.combo_type.bind("<<ComboboxSelected>>", lambda _e: self._sync_fields())
+
+        self.lbl_url = tk.Label(
+            body,
+            text="Webhook URL (Discord/Slack) or Telegram Bot Token",
+            bg=BG_SURFACE,
+            fg=FG_MUTED,
+            font=FONT_SMALL,
+            anchor="w",
+        )
+        self.lbl_url.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+
+        self.entry_url = make_entry(body, self.var_webhook_url, show="•", width=34)
+        self.entry_url.grid(row=6, column=0, sticky="ew", ipady=4, padx=(0, 8), pady=(0, 10))
+
+        self.chk_show_url = tk.Checkbutton(
+            body,
+            text="Show",
+            variable=self.var_show_url,
+            command=lambda: self.entry_url.configure(show="" if self.var_show_url.get() else "•"),
+            bg=BG_SURFACE,
+            fg=FG_MUTED,
+            selectcolor=BG_CANVAS,
+            activebackground=BG_SURFACE,
+            activeforeground=FG_PRIMARY,
+            font=FONT_UI,
+        )
+        self.chk_show_url.grid(row=6, column=1, sticky="w", pady=(0, 10))
+
+        self.lbl_chat = tk.Label(
+            body,
+            text="Telegram Chat ID",
+            bg=BG_SURFACE,
+            fg=FG_MUTED,
+            font=FONT_SMALL,
+            anchor="w",
+        )
+        self.lbl_chat.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+
+        self.entry_chat = make_entry(body, self.var_chat_id, width=38)
+        self.entry_chat.grid(row=8, column=0, columnspan=2, sticky="ew", ipady=4, pady=(0, 16))
+
+        btn_bar = tk.Frame(body, bg=BG_SURFACE)
+        btn_bar.grid(row=9, column=0, columnspan=2, sticky="ew")
+
+        make_button(btn_bar, "Send Test", self._on_test, variant="secondary", padx=12, pady=6).pack(
+            side="left"
+        )
+        make_button(btn_bar, "Save", self._on_save, variant="primary", padx=16, pady=6).pack(
+            side="right"
+        )
+        make_button(btn_bar, "Cancel", self.destroy, variant="secondary", padx=14, pady=6).pack(
+            side="right", padx=(0, 8)
+        )
+
+    def _sync_fields(self) -> None:
+        wtype = self.var_webhook_type.get().strip().lower()
+        url_state = "disabled" if wtype == "none" else "normal"
+        chat_state = "normal" if wtype == "telegram" else "disabled"
+        self.entry_url.configure(state=url_state)
+        self.chk_show_url.configure(state=url_state)
+        self.entry_chat.configure(state=chat_state)
+
+    def _current_config(self) -> NotificationConfig:
+        return NotificationConfig(
+            desktop_enabled=bool(self.var_desktop.get()),
+            webhook_type=self.var_webhook_type.get().strip().lower(),
+            webhook_url=self.var_webhook_url.get().strip(),
+            telegram_chat_id=self.var_chat_id.get().strip(),
+            only_on_alert=bool(self.var_only_alert.get()),
+        )
+
+    def _on_test(self) -> None:
+        cfg = self._current_config()
+        if cfg.desktop_enabled:
+            send_desktop_notification("SSH Server Updater", "Test notification from Settings.")
+        if cfg.webhook_type != "none":
+            ok, msg = send_webhook(cfg, "SSH Server Updater", "Test alert from Settings.")
+            if ok:
+                messagebox.showinfo("Test Sent", msg, parent=self)
+            else:
+                messagebox.showerror("Test Failed", msg, parent=self)
+        elif cfg.desktop_enabled:
+            messagebox.showinfo("Test Sent", "Desktop notification sent.", parent=self)
+        else:
+            messagebox.showinfo("Nothing Enabled", "Enable desktop or webhook notifications first.", parent=self)
+
+    def _on_save(self) -> None:
+        save_notification_config(self.db, self._current_config())
+        self.saved = True
+        self.destroy()

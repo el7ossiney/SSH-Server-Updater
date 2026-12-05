@@ -1,17 +1,20 @@
-"""Unit tests for env_loader and SshAliasRunner."""
+"""Unit tests for SSH Server Updater modules, CLI, alerts, and persistence."""
 
 from datetime import datetime, timedelta
+import io
+import json
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from db_store import DatabaseStore
-from distros import (
+from ssh_updater.application.cli import run_cli
+from ssh_updater.domain.distros import (
     DISTROS,
     build_test_connection_script,
     build_update_script,
@@ -19,11 +22,50 @@ from distros import (
     get_distro_by_label,
     list_distro_labels,
 )
-from env_loader import load_targets, normalize_alias_key, parse_env_file
-from models import RunLogEntry, ServerTarget
-from secret_box import protect_secret, unprotect_secret
-from ssh_config_parser import parse_ssh_config_hosts
-from ssh_runner import SshAliasRunner
+from ssh_updater.domain.models import RunLogEntry, ServerRunResult, ServerTarget
+import ssh_updater.infrastructure.db_store as db_store_module
+from ssh_updater.infrastructure.db_store import DatabaseStore
+from ssh_updater.infrastructure.env_loader import load_targets, normalize_alias_key, parse_env_file
+from ssh_updater.infrastructure.notifier import (
+    NotificationConfig,
+    notify_batch_summary,
+    send_webhook,
+    validate_https_url,
+)
+from ssh_updater.infrastructure.secret_box import protect_secret, unprotect_secret
+from ssh_updater.infrastructure.ssh_config_parser import parse_ssh_config_hosts
+from ssh_updater.infrastructure.ssh_runner import SshAliasRunner
+from ssh_updater.infrastructure.update_checker import check_latest_release, parse_version
+
+_ORIG_PROTECT = db_store_module.protect_secret
+_ORIG_UNPROTECT = db_store_module.unprotect_secret
+
+
+def _ci_mock_protect(plaintext: str) -> bytes:
+    if not plaintext:
+        return b""
+    masked = bytes(b ^ 0x5A for b in plaintext.encode("utf-8"))
+    return b"CI_ENC:" + masked
+
+
+def _ci_mock_unprotect(blob: bytes) -> str:
+    if not blob:
+        return ""
+    raw = bytes(blob)
+    if raw.startswith(b"CI_ENC:"):
+        return bytes(b ^ 0x5A for b in raw[7:]).decode("utf-8")
+    return _ORIG_UNPROTECT(blob)
+
+
+def setUpModule() -> None:
+    if sys.platform != "win32":
+        db_store_module.protect_secret = _ci_mock_protect
+        db_store_module.unprotect_secret = _ci_mock_unprotect
+
+
+def tearDownModule() -> None:
+    db_store_module.protect_secret = _ORIG_PROTECT
+    db_store_module.unprotect_secret = _ORIG_UNPROTECT
 
 
 class FakeStdin:
@@ -372,6 +414,7 @@ class TestSshAliasRunner(unittest.TestCase):
 
 
 class TestSecretBox(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows DPAPI test")
     def test_dpapi_roundtrip_and_empty(self) -> None:
         self.assertEqual(protect_secret(""), b"")
         self.assertEqual(unprotect_secret(b""), "")
@@ -1029,6 +1072,316 @@ class TestV11Features(unittest.TestCase):
             self.assertEqual(reassigned, 1)
             self.assertEqual(store.list_groups(), ["General"])
             self.assertEqual(store.list_servers()[0].group_name, "General")
+
+
+class _FakeHttpResponse:
+    def __init__(self, body: bytes = b"{}", status: int = 200) -> None:
+        self._body = body
+        self.status = status
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+
+class TestV20Features(unittest.TestCase):
+    def test_distros_security_only_scripts(self) -> None:
+        deb_sec = build_update_script("debian_ubuntu", security_only=True)
+        self.assertNotIn("'", deb_sec)
+        self.assertNotIn("\n", deb_sec)
+        self.assertIn('grep -i "security"', deb_sec)
+        self.assertIn("apt-get install -y --only-upgrade", deb_sec)
+
+        rhel_sec = build_update_script("rhel_fedora", security_only=True)
+        self.assertNotIn("'", rhel_sec)
+        self.assertNotIn("\n", rhel_sec)
+        self.assertIn("--security", rhel_sec)
+
+        alpine_sec = build_update_script("alpine", security_only=True)
+        self.assertNotIn("'", alpine_sec)
+        self.assertNotIn("\n", alpine_sec)
+
+    def test_runner_health_check_pass_and_fail(self) -> None:
+        captured_cmds: list[list[str]] = []
+
+        # Case 1: upgrade succeeds and health check returns exit 0
+        procs_ok = [
+            FakePopenProcess(
+                lines=[
+                    b"__UPDATES_COUNT__:1\n",
+                    b"Inst curl [1.0] (1.1)\n",
+                    b"__UPGRADED__:1\n",
+                    b"__NO_REBOOT__\n",
+                ],
+                exit_code=0,
+            ),
+            FakePopenProcess(lines=[b"active\n"], exit_code=0),
+        ]
+
+        def factory_ok(cmd, **_kwargs):
+            captured_cmds.append(list(cmd))
+            return procs_ok.pop(0)
+
+        runner_ok = SshAliasRunner(popen_factory=factory_ok)
+        res_ok = runner_ok.run_server(
+            target=ServerTarget(
+                alias="web1",
+                sudo_password="pw",
+                health_check_cmd="systemctl is-active nginx",
+            ),
+            on_output=lambda _s: None,
+            on_stage=lambda _s: None,
+            cancel_event=threading.Event(),
+        )
+        self.assertTrue(res_ok.success)
+        self.assertTrue(res_ok.upgraded)
+        self.assertIs(res_ok.health_ok, True)
+        self.assertEqual(len(captured_cmds), 2)
+        self.assertIn("systemctl is-active nginx", captured_cmds[1][-1])
+
+        # Case 2: health check fails with non-zero exit code
+        procs_fail = [
+            FakePopenProcess(
+                lines=[b"__UPDATES_COUNT__:1\n", b"__UPGRADED__:1\n", b"__NO_REBOOT__\n"],
+                exit_code=0,
+            ),
+            FakePopenProcess(lines=[b"inactive\n"], exit_code=3),
+        ]
+        runner_fail = SshAliasRunner(popen_factory=lambda *_a, **_kw: procs_fail.pop(0))
+        res_fail = runner_fail.run_server(
+            target=ServerTarget(
+                alias="web1",
+                sudo_password="pw",
+                health_check_cmd="systemctl is-active nginx",
+            ),
+            on_output=lambda _s: None,
+            on_stage=lambda _s: None,
+            cancel_event=threading.Event(),
+        )
+        self.assertFalse(res_fail.success)
+        self.assertIs(res_fail.health_ok, False)
+        self.assertIn("Health check failed", res_fail.error_message)
+
+    def test_db_v20_migrations_and_secret_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "v20_legacy.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                """
+                CREATE TABLE servers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    alias TEXT NOT NULL UNIQUE,
+                    sudo_password_enc BLOB NOT NULL DEFAULT X'',
+                    distro TEXT NOT NULL DEFAULT 'auto',
+                    group_name TEXT NOT NULL DEFAULT 'General',
+                    autoremove INTEGER NOT NULL DEFAULT 0,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    last_run_at TEXT NOT NULL DEFAULT '',
+                    last_status TEXT NOT NULL DEFAULT '',
+                    last_updates INTEGER NOT NULL DEFAULT 0,
+                    last_reboot_required INTEGER NOT NULL DEFAULT 0,
+                    last_reboot_packages TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            store = DatabaseStore(db_path)
+            pragma_conn = sqlite3.connect(str(db_path))
+            cols = {row[1] for row in pragma_conn.execute("PRAGMA table_info(servers)")}
+            pragma_conn.close()
+            self.assertIn("security_only", cols)
+            self.assertIn("health_check_cmd", cols)
+
+            store.add_server(
+                "api1",
+                "pw",
+                security_only=True,
+                health_check_cmd="curl -sf http://localhost/health",
+            )
+            matches = [s for s in store.list_servers(only_enabled=False) if s.alias == "api1"]
+            self.assertEqual(len(matches), 1)
+            fetched = matches[0]
+            self.assertTrue(fetched.security_only)
+            self.assertEqual(fetched.health_check_cmd, "curl -sf http://localhost/health")
+
+            secret_url = "https://discord.com/api/webhooks/12345/secret-token"
+            store.set_secret_setting("notify_webhook_url", secret_url)
+            raw_conn = sqlite3.connect(str(db_path))
+            raw_val = raw_conn.execute(
+                "SELECT value FROM app_settings WHERE key = 'notify_webhook_url'"
+            ).fetchone()[0]
+            raw_conn.close()
+            self.assertNotIn("secret-token", raw_val)
+            self.assertEqual(store.get_secret_setting("notify_webhook_url"), secret_url)
+
+    def test_notifier_validation_webhooks_and_only_on_alert(self) -> None:
+        with self.assertRaises(ValueError):
+            validate_https_url("http://insecure.example.com/hook")
+        with self.assertRaises(ValueError):
+            validate_https_url("")
+
+        sent_requests: list[tuple[str, dict]] = []
+
+        def fake_opener(req, timeout=10):
+            body = json.loads(req.data.decode("utf-8"))
+            sent_requests.append((req.full_url, body))
+            return _FakeHttpResponse(status=204)
+
+        ok_discord, _ = send_webhook(
+            NotificationConfig(
+                webhook_type="discord",
+                webhook_url="https://discord.com/api/webhooks/1/abc",
+            ),
+            "Title",
+            "Body",
+            opener=fake_opener,
+        )
+        self.assertTrue(ok_discord)
+        self.assertIn("content", sent_requests[-1][1])
+
+        ok_slack, _ = send_webhook(
+            NotificationConfig(
+                webhook_type="slack",
+                webhook_url="https://hooks.slack.com/services/T/B/X",
+            ),
+            "Title",
+            "Body",
+            opener=fake_opener,
+        )
+        self.assertTrue(ok_slack)
+        self.assertIn("text", sent_requests[-1][1])
+
+        ok_tg, _ = send_webhook(
+            NotificationConfig(
+                webhook_type="telegram",
+                webhook_url="123456:BOT_TOKEN_XYZ",
+                telegram_chat_id="-100999",
+            ),
+            "Title",
+            "Body",
+            opener=fake_opener,
+        )
+        self.assertTrue(ok_tg)
+        self.assertEqual(
+            sent_requests[-1][0],
+            "https://api.telegram.org/bot123456:BOT_TOKEN_XYZ/sendMessage",
+        )
+        self.assertEqual(sent_requests[-1][1]["chat_id"], "-100999")
+
+        # only_on_alert skips clean runs, sends on failure/reboot
+        before_count = len(sent_requests)
+        clean_res = [ServerRunResult(alias="web1", success=True, upgraded=True, reboot_required=False)]
+        ok_skip, msg_skip = notify_batch_summary(
+            NotificationConfig(
+                webhook_type="slack",
+                webhook_url="https://hooks.slack.com/services/T/B/X",
+                only_on_alert=True,
+            ),
+            clean_res,
+            opener=fake_opener,
+        )
+        self.assertTrue(ok_skip)
+        self.assertIn("Skipped", msg_skip)
+        self.assertEqual(len(sent_requests), before_count)
+
+        fail_res = [ServerRunResult(alias="web1", success=False, error_message="Timeout")]
+        ok_alert, _ = notify_batch_summary(
+            NotificationConfig(
+                webhook_type="slack",
+                webhook_url="https://hooks.slack.com/services/T/B/X",
+                only_on_alert=True,
+            ),
+            fail_res,
+            opener=fake_opener,
+        )
+        self.assertTrue(ok_alert)
+        self.assertEqual(len(sent_requests), before_count + 1)
+
+    def test_update_checker_semver_and_failures(self) -> None:
+        self.assertGreater(parse_version("v2.1.0"), parse_version("2.0.0"))
+        self.assertEqual(parse_version("v2.0.0"), parse_version("2.0.0"))
+
+        newer_payload = json.dumps(
+            {
+                "tag_name": "v2.1.0",
+                "html_url": "https://github.com/el7ossiney/SSH-Server-Updater/releases/tag/v2.1.0",
+            }
+        ).encode("utf-8")
+        found = check_latest_release(
+            "2.0.0",
+            opener=lambda _req, timeout=5: _FakeHttpResponse(body=newer_payload, status=200),
+        )
+        self.assertEqual(
+            found,
+            ("v2.1.0", "https://github.com/el7ossiney/SSH-Server-Updater/releases/tag/v2.1.0"),
+        )
+
+        same_found = check_latest_release(
+            "2.1.0",
+            opener=lambda _req, timeout=5: _FakeHttpResponse(body=newer_payload, status=200),
+        )
+        self.assertIsNone(same_found)
+
+        bad_url_payload = json.dumps(
+            {"tag_name": "v9.9.9", "html_url": "https://evil.example.com/release"}
+        ).encode("utf-8")
+        self.assertIsNone(
+            check_latest_release(
+                "2.0.0",
+                opener=lambda _req, timeout=5: _FakeHttpResponse(body=bad_url_payload, status=200),
+            )
+        )
+
+        def fail_opener(_req, timeout=5):
+            raise urllib.error.URLError("offline")
+
+        self.assertIsNone(check_latest_release("2.0.0", opener=fail_opener))
+
+    def test_headless_cli_exit_codes_and_logging(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "cli.db"
+            store = DatabaseStore(db_path)
+
+            # Empty DB -> exit code 2
+            self.assertEqual(run_cli(["--headless", "--db", str(db_path)]), 2)
+
+            store.add_server("web1", "pw", group_name="Prod", enabled=True)
+            store.add_server("db1", "pw", group_name="Staging", enabled=True)
+
+            proc_ok = FakePopenProcess(
+                lines=[b"__UPDATES_COUNT__:0\n", b"__NO_UPDATES__\n", b"__NO_REBOOT__\n"],
+                exit_code=0,
+            )
+            runner_ok = SshAliasRunner(popen_factory=lambda *_a, **_kw: proc_ok)
+            code_ok = run_cli(
+                ["--headless", "--db", str(db_path), "--group", "Prod", "--check-only"],
+                runner=runner_ok,
+            )
+            self.assertEqual(code_ok, 0)
+            logs = store.list_recent_logs(alias="web1")
+            self.assertEqual(len(logs), 1)
+            self.assertEqual(logs[0].status, "up_to_date")
+
+            # Failure -> exit code 1
+            proc_fail = FakePopenProcess(
+                lines=[b"ssh: connect to host db1: Connection refused\n"],
+                exit_code=255,
+            )
+            runner_fail = SshAliasRunner(popen_factory=lambda *_a, **_kw: proc_fail)
+            code_fail = run_cli(
+                ["--headless", "--db", str(db_path), "--alias", "db1", "--security-only"],
+                runner=runner_fail,
+            )
+            self.assertEqual(code_fail, 1)
 
 
 if __name__ == "__main__":

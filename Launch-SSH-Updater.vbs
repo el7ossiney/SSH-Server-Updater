@@ -2,7 +2,7 @@ Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
 baseDir = fso.GetParentFolderName(WScript.ScriptFullName)
 venvPython = fso.BuildPath(baseDir, ".venv\Scripts\pythonw.exe")
-appScript = fso.BuildPath(baseDir, "app.py")
+appScript = fso.BuildPath(baseDir, "main.py")
 
 If fso.FileExists(venvPython) Then
     pythonExe = """" & venvPython & """"

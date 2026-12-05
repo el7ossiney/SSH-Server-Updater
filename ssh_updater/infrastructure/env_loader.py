@@ -3,8 +3,8 @@
 from pathlib import Path
 import re
 
-from distros import get_distro
-from models import ServerTarget
+from ssh_updater.domain.distros import get_distro
+from ssh_updater.domain.models import ServerTarget
 
 
 def _unescape_double_quoted(raw: str) -> str:

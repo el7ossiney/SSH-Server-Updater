@@ -7,10 +7,10 @@ import json
 from pathlib import Path
 import sqlite3
 
-from distros import get_distro
-from env_loader import load_targets
-from models import RunLogEntry, ServerTarget
-from secret_box import protect_secret, unprotect_secret
+from ssh_updater.domain.distros import get_distro
+from ssh_updater.infrastructure.env_loader import load_targets
+from ssh_updater.domain.models import RunLogEntry, ServerTarget
+from ssh_updater.infrastructure.secret_box import protect_secret, unprotect_secret
 
 
 SCHEMA_SQL = """
@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS servers (
     distro TEXT NOT NULL DEFAULT 'auto',
     group_name TEXT NOT NULL DEFAULT 'General',
     autoremove INTEGER NOT NULL DEFAULT 0,
+    security_only INTEGER NOT NULL DEFAULT 0,
+    health_check_cmd TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
     notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
@@ -53,6 +55,12 @@ CREATE TABLE IF NOT EXISTS groups (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE COLLATE NOCASE,
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT '',
+    secret_enc BLOB NOT NULL DEFAULT X''
 );
 
 CREATE INDEX IF NOT EXISTS idx_run_logs_alias_id ON run_logs (alias, id DESC);
@@ -118,6 +126,14 @@ class DatabaseStore:
                     conn.execute(
                         "ALTER TABLE servers ADD COLUMN autoremove INTEGER NOT NULL DEFAULT 0"
                     )
+                if "security_only" not in cols:
+                    conn.execute(
+                        "ALTER TABLE servers ADD COLUMN security_only INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "health_check_cmd" not in cols:
+                    conn.execute(
+                        "ALTER TABLE servers ADD COLUMN health_check_cmd TEXT NOT NULL DEFAULT ''"
+                    )
                 now = _now_str()
                 conn.execute(
                     "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?, ?)",
@@ -149,6 +165,8 @@ class DatabaseStore:
             distro=distro_key,
             group_name=group_name,
             autoremove=bool(row["autoremove"]),
+            security_only=bool(row["security_only"]),
+            health_check_cmd=str(row["health_check_cmd"] or ""),
             enabled=bool(row["enabled"]),
             notes=str(row["notes"] or ""),
             last_run_at=str(row["last_run_at"] or ""),
@@ -296,8 +314,10 @@ class DatabaseStore:
         distro: str = "auto",
         group_name: str = "General",
         autoremove: bool = False,
+        security_only: bool = False,
+        health_check_cmd: str = "",
     ) -> int:
-        """Insert a new server with DPAPI-encrypted sudo password."""
+        """Insert a new server with OS-encrypted sudo password."""
         clean_alias = alias.strip()
         if not clean_alias:
             raise ValueError("SSH alias is required.")
@@ -315,8 +335,9 @@ class DatabaseStore:
                     cur = conn.execute(
                         """
                         INSERT INTO servers (
-                            alias, sudo_password_enc, distro, group_name, autoremove, enabled, notes, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            alias, sudo_password_enc, distro, group_name,
+                            autoremove, security_only, health_check_cmd, enabled, notes, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             clean_alias,
@@ -324,6 +345,8 @@ class DatabaseStore:
                             distro_key,
                             clean_group,
                             1 if autoremove else 0,
+                            1 if security_only else 0,
+                            health_check_cmd.strip(),
                             1 if enabled else 0,
                             notes.strip(),
                             _now_str(),
@@ -343,6 +366,8 @@ class DatabaseStore:
         distro: str = "auto",
         group_name: str = "General",
         autoremove: bool = False,
+        security_only: bool = False,
+        health_check_cmd: str = "",
     ) -> None:
         """Update server fields; preserve existing password if sudo_password is None."""
         clean_alias = alias.strip()
@@ -362,7 +387,8 @@ class DatabaseStore:
                         conn.execute(
                             """
                             UPDATE servers
-                            SET alias = ?, distro = ?, group_name = ?, autoremove = ?, enabled = ?, notes = ?
+                            SET alias = ?, distro = ?, group_name = ?, autoremove = ?,
+                                security_only = ?, health_check_cmd = ?, enabled = ?, notes = ?
                             WHERE id = ?
                             """,
                             (
@@ -370,6 +396,8 @@ class DatabaseStore:
                                 distro_key,
                                 clean_group,
                                 1 if autoremove else 0,
+                                1 if security_only else 0,
+                                health_check_cmd.strip(),
                                 1 if enabled else 0,
                                 notes.strip(),
                                 server_id,
@@ -381,7 +409,8 @@ class DatabaseStore:
                             """
                             UPDATE servers
                             SET alias = ?, sudo_password_enc = ?, distro = ?, group_name = ?,
-                                autoremove = ?, enabled = ?, notes = ?
+                                autoremove = ?, security_only = ?, health_check_cmd = ?,
+                                enabled = ?, notes = ?
                             WHERE id = ?
                             """,
                             (
@@ -390,6 +419,8 @@ class DatabaseStore:
                                 distro_key,
                                 clean_group,
                                 1 if autoremove else 0,
+                                1 if security_only else 0,
+                                health_check_cmd.strip(),
                                 1 if enabled else 0,
                                 notes.strip(),
                                 server_id,
@@ -650,3 +681,52 @@ class DatabaseStore:
             blocks.append("\n".join(header))
         out.write_text("\n\n".join(blocks) + ("\n" if blocks else ""), encoding="utf-8")
         return len(entries)
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        """Read a plain setting value from app_settings."""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT value FROM app_settings WHERE key = ?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return default
+        return str(row["value"] or "")
+
+    def set_setting(self, key: str, value: str) -> None:
+        """Persist a plain setting value into app_settings."""
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO app_settings (key, value, secret_enc)
+                    VALUES (?, ?, X'')
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (key, str(value)),
+                )
+
+    def get_secret_setting(self, key: str) -> str:
+        """Read and decrypt a secret setting from app_settings."""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT secret_enc FROM app_settings WHERE key = ?",
+                (key,),
+            ).fetchone()
+        if row is None or not row["secret_enc"]:
+            return ""
+        return unprotect_secret(bytes(row["secret_enc"]))
+
+    def set_secret_setting(self, key: str, plaintext: str) -> None:
+        """Encrypt and persist a secret setting in app_settings."""
+        enc = sqlite3.Binary(protect_secret(plaintext))
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO app_settings (key, value, secret_enc)
+                    VALUES (?, '', ?)
+                    ON CONFLICT(key) DO UPDATE SET secret_enc = excluded.secret_enc
+                    """,
+                    (key, enc),
+                )

@@ -2,78 +2,97 @@
 
 [![CI](https://github.com/el7ossiney/SSH-Server-Updater/actions/workflows/ci.yml/badge.svg)](https://github.com/el7ossiney/SSH-Server-Updater/actions/workflows/ci.yml)
 
-A modern Windows desktop application (Tkinter + SQLite + Windows OpenSSH) that automates package checks, conditional upgrades, and reboot detection across multiple Linux servers using your existing `~/.ssh/config` aliases.
+A modern, cross-platform desktop & CLI updater (Tkinter + SQLite + OpenSSH) for managing updates, security patches, health checks, and reboot detection across multiple Linux servers using your existing `~/.ssh/config` aliases.
 
-## Features (v1.1.0)
+## Features (v2.0.0)
 
-- **Modern Dark UI**: Navigation sidebar, live KPI summary cards (`Total`, `Up to Date`, `Needs Reboot`, `Failed`), draggable panes, Windows 11 dark titlebar, and a custom `.ico` icon.
-- **Server Groups & Filtering**: Click **Groups** to create, rename, or delete groups (`General`, `Production`, `Staging`, `HomeLab`, or custom groups), filter the dashboard, and run **Run All** / **Run Group** or **Check Only** per group.
-- **Test Connection**: Verify SSH connectivity, `sudo` authentication, detected OS/distro, and `/` free disk space on any server without modifying packages.
-- **Import from `~/.ssh/config`**: Discover all `Host` aliases from your OpenSSH config (including `Include` files) and import them in one click.
-- **Multi-Distribution Support**: Select a Linux distribution per server (or leave on **Auto-detect**):
-  - **Auto-detect** (`auto`)
-  - **Ubuntu / Debian** (`apt-get`)
-  - **Fedora / RHEL / Rocky / Alma** (`dnf`)
-  - **CentOS / RHEL Legacy** (`yum`)
-  - **Arch Linux / Manjaro** (`pacman`)
-  - **openSUSE / SLES** (`zypper`)
-  - **Alpine Linux** (`apk`)
-- **Optional `autoremove`**: Per-server option to remove unused packages/orphans automatically after upgrading.
-- **Auto-Loop & Parallel Execution**: Automatically loops over all enabled servers on startup with configurable concurrency (`1`, `2`, `3`, or `5` parallel workers).
-- **Check Only (Dry-Run) & Run Selected**: Preview available updates across servers without installing anything via **Check Only**, or update a single server on demand with **Run Selected**.
-- **Pre-flight Disk Check**: Verifies free disk space on `/` (>= 250 MB) and `/boot` (>= 50 MB) before installing upgrades and aborts safely if space is critically low.
-- **Reboot Detection & One-Click Reboot**: Checks distro-specific reboot indicators (`/var/run/reboot-required`, `needs-restarting -r`, `zypper needs-rebooting`, kernel module mismatch) and highlights servers needing a reboot.
-- **SQLite Store, Log Retention & Export (`updater.db`)**: Stores server aliases, Windows DPAPI-encrypted `sudo` passwords, and full run history logs with **Export CSV**, **Export TXT**, and **Clean Old Logs...** retention cleanup.
-- **Clean Shutdown**: Closing the window immediately terminates all active SSH child processes with nothing left running in the background.
+- **Cross-Platform Secret Security**: Stores `sudo` passwords and webhook tokens encrypted with **Windows DPAPI** on Windows, **macOS Keychain** on macOS, or **libsecret (`secret-tool`)** on Linux.
+- **Headless CLI & Scheduling**: Run automated checks/updates without opening the UI (`--headless --check-only --group Production --notify`) from Windows Task Scheduler or cron.
+- **Security Updates Only & Post-Update Health Checks**: Per-server options to install security updates only and run a post-update verification command (e.g. `systemctl is-active nginx`).
+- **Notifications & Webhooks**: Desktop notifications plus **Discord**, **Slack**, and **Telegram** webhook alerts (configurable in **Settings**, with "notify only on failure or reboot" support).
+- **In-App Update Checker**: Checks GitHub Releases on launch and shows a non-intrusive badge when a newer version is available.
+- **Modern Dark UI**: Navigation sidebar, live KPI cards, draggable panes, server groups (**Groups**), **Test Connection**, **Import SSH Config**, **Check Only**, **Run Selected**, parallel workers, and **Logs History** with CSV/TXT export and retention cleanup.
+- **Multi-Distribution Support**: Auto-detect, Ubuntu/Debian (`apt`), Fedora/RHEL/Rocky/Alma (`dnf`), CentOS Legacy (`yum`), Arch (`pacman`), openSUSE/SLES (`zypper`), and Alpine (`apk`).
+- **Pre-flight Disk Check & Clean Shutdown**: Checks `/` and `/boot` free space before upgrading and terminates all active SSH processes immediately when closed.
 
 ## Requirements
 
-- Windows 10 or Windows 11 (uses Windows DPAPI and built-in OpenSSH `ssh.exe`)
-- Python 3.10+ (standard library only — no third-party `pip` packages required), or download the standalone `.exe` from **Releases**
-- SSH aliases configured in `%USERPROFILE%\.ssh\config`
+- **OS**: Windows 10/11, macOS, or Linux (with `libsecret-tools` for encrypted secret storage on Linux)
+- **Python**: 3.10+ (standard library only — zero `pip` packages required when running from source), or download a prebuilt binary from **Releases**
+- **OpenSSH**: `ssh` CLI with aliases configured in `~/.ssh/config`
 
 ## Quick Start
 
-1. Download `SSH-Server-Updater.exe` from [Releases](https://github.com/el7ossiney/SSH-Server-Updater/releases), or clone the repository:
+1. Download the binary for your OS from [Releases](https://github.com/el7ossiney/SSH-Server-Updater/releases), or clone the repository:
    ```bash
    git clone https://github.com/el7ossiney/SSH-Server-Updater.git
    cd SSH-Server-Updater
    ```
-2. Launch the app by double-clicking **`Launch-SSH-Updater.vbs`** (no console window) or **`run.bat`**, or run:
-   ```bash
-   python app.py
-   ```
+2. Launch the desktop app:
+   - Windows: double-click **`Launch-SSH-Updater.vbs`** or **`run.bat`**, or run `python main.py`
+   - Linux / macOS: `python3 main.py`
 3. Click **Import SSH Config** (or **+ Add Server**) to save your SSH aliases and optional `sudo` passwords into `updater.db`.
-   - *(Optional)* You can also copy `.env.example` to `.env` to auto-import aliases on first launch when `updater.db` has no servers yet.
 
-## Windows SmartScreen & Verification
+## Headless CLI Usage (Task Scheduler / Cron)
 
-Because `SSH-Server-Updater.exe` is built automatically on GitHub Actions without a commercial code-signing certificate, Windows Defender SmartScreen may show *"Windows protected your PC"* on the first launch:
+```bash
+# Dry-run check across Production group with notifications
+python main.py --headless --check-only --group Production --notify
 
-1. Click **More info** -> **Run anyway**, **or** run directly from source with `python app.py` (no SmartScreen prompt).
-2. To verify the downloaded executable matches the official GitHub Actions build, compare its SHA-256 hash against `SHA256SUMS.txt` attached to the release:
+# Upgrade all enabled servers in parallel with security updates only
+python main.py --headless --security-only --parallel 5 --notify
+
+# Run a single server alias
+python main.py --headless --alias web1
+```
+
+Works identically with the compiled executable (`SSH-Server-Updater.exe --headless ...`).
+
+## Windows SmartScreen & Code Signing
+
+The Windows `.exe` is built automatically on GitHub Actions without a commercial code-signing certificate, so Windows Defender SmartScreen will show *"Windows protected your PC"* until the binary is signed with a trusted certificate (or builds reputation):
+
+1. Click **More info** -> **Run anyway**, **or** run directly from source with `python main.py` (never triggers SmartScreen).
+2. Verify the downloaded binary against `SHA256SUMS.txt` attached to every release:
    ```powershell
    Get-FileHash .\SSH-Server-Updater.exe -Algorithm SHA256
    ```
 
-## Security & Privacy
+## Project Structure
 
-- `sudo` passwords are encrypted with **Windows DPAPI** before being stored in `updater.db` and are scrubbed from terminal logs and stored `run_logs` output.
-- `.gitignore` excludes `.env`, `*.db` (`updater.db`), `.venv/`, and local shortcut/cache files so personal servers, secrets, and logs are never committed.
+```text
+SSH-Server-Updater/
+├── main.py                      # Single entry point (GUI or --headless CLI)
+├── assets/
+│   └── app.ico                  # Desktop application icon
+├── ssh_updater/
+│   ├── __init__.py              # Version & path helpers
+│   ├── domain/
+│   │   ├── models.py            # Dataclasses (ServerTarget, ServerRunResult, RunLogEntry)
+│   │   └── distros.py           # Distro scripts, security filters, disk preflight
+│   ├── infrastructure/
+│   │   ├── db_store.py          # SQLite persistence & migrations
+│   │   ├── env_loader.py        # Legacy .env target loader
+│   │   ├── notifier.py          # Desktop notifications & Discord/Slack/Telegram webhooks
+│   │   ├── secret_box.py        # DPAPI (Windows), Keychain (macOS), libsecret (Linux)
+│   │   ├── ssh_config_parser.py # ~/.ssh/config alias discovery
+│   │   ├── ssh_runner.py        # OpenSSH process execution & secret scrubbing
+│   │   └── update_checker.py    # GitHub Releases version checker
+│   ├── application/
+│   │   ├── batch_runner.py      # Shared parallel worker pool & SQLite log writer
+│   │   └── cli.py               # Headless CLI argument parser & runner
+│   └── ui/
+│       ├── app.py               # Tkinter desktop application & navigation
+│       ├── dialogs.py           # Modal dialogs (Server, Groups, Import, Settings)
+│       └── theme.py             # Color palette & ttk styles
+└── tests/
+    └── test_updater.py          # Unit test suite
+```
 
 ## Running Tests
 
 ```bash
 python -m unittest discover -s tests -v
-```
-
-## Building a Standalone `.exe`
-
-Pushing a version tag (e.g. `v1.1.0`) automatically builds `SSH-Server-Updater.exe` via GitHub Actions and attaches it to a GitHub Release. To build locally:
-
-```bash
-pip install pyinstaller
-pyinstaller --noconfirm --onefile --windowed --icon assets/app.ico --add-data "assets/app.ico;assets" --name "SSH-Server-Updater" app.py
 ```
 
 ## License

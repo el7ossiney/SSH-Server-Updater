@@ -13,6 +13,8 @@ class ServerTarget:
     distro: str = "auto"
     group_name: str = "General"
     autoremove: bool = False
+    security_only: bool = False
+    health_check_cmd: str = ""
     enabled: bool = True
     notes: str = ""
     last_run_at: str = ""
@@ -35,6 +37,8 @@ class ServerRunResult:
     error_message: str = ""
     cancelled: bool = False
     check_only: bool = False
+    health_ok: bool | None = None
+    health_message: str = ""
 
 
 @dataclass

@@ -1,6 +1,5 @@
 """Modern desktop GUI application for multi-distro SSH server updates and SQLite logs."""
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 import queue
@@ -9,14 +8,20 @@ import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
+import webbrowser
 
-from db_store import DatabaseStore
-from dialogs import ImportSshConfigDialog, ManageGroupsDialog, ServerDialog
-from distros import get_distro
-from models import RunLogEntry, ServerRunResult, ServerTarget
-from ssh_config_parser import parse_ssh_config_hosts
-from ssh_runner import SshAliasRunner
-from theme import (
+from ssh_updater import APP_VERSION, resolve_app_dir, resource_path
+from ssh_updater.application.batch_runner import run_batch
+from ssh_updater.application.cli import run_cli
+from ssh_updater.infrastructure.db_store import DatabaseStore
+from ssh_updater.ui.dialogs import ImportSshConfigDialog, ManageGroupsDialog, ServerDialog, SettingsDialog
+from ssh_updater.domain.distros import get_distro
+from ssh_updater.domain.models import RunLogEntry, ServerRunResult, ServerTarget
+from ssh_updater.infrastructure.notifier import load_notification_config, notify_batch_summary
+from ssh_updater.infrastructure.ssh_config_parser import parse_ssh_config_hosts
+from ssh_updater.infrastructure.ssh_runner import SshAliasRunner, scrub_secret
+from ssh_updater.infrastructure.update_checker import check_latest_release
+from ssh_updater.ui.theme import (
     ACCENT,
     ACCENT_ERROR,
     ACCENT_INFO,
@@ -56,21 +61,7 @@ from theme import (
 )
 
 
-APP_VERSION = "1.1.0"
-
-
-def _resolve_app_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parent
-
-
-def _resource_path(relative_path: str) -> Path:
-    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-    return base / relative_path
-
-
-APP_DIR = _resolve_app_dir()
+APP_DIR = resolve_app_dir()
 ENV_PATH = APP_DIR / ".env"
 DB_PATH = APP_DIR / "updater.db"
 
@@ -79,14 +70,8 @@ def _now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _scrub_secret(text: str, secret: str) -> str:
-    if secret and secret in text:
-        return text.replace(secret, "***")
-    return text
-
-
 class SshUpdaterApp:
-    """Main Tkinter controller for v1.1.0 modern SSH Server Updater."""
+    """Main Tkinter controller for v2.0.0 cross-platform SSH Server Updater."""
 
     def __init__(
         self,
@@ -140,8 +125,10 @@ class SshUpdaterApp:
         self._switch_view("dashboard")
         self._poll_queue()
 
-        if auto_start and any(s.enabled for s in self.servers):
-            self.root.after(250, self._on_run_all)
+        if auto_start:
+            self._start_update_check()
+            if any(s.enabled for s in self.servers):
+                self.root.after(250, self._on_run_all)
 
     def _configure_window(self) -> None:
         self.root.title(f"SSH Server Updater  v{APP_VERSION}")
@@ -150,7 +137,7 @@ class SshUpdaterApp:
         self.root.configure(bg=BG_CANVAS)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        icon_file = _resource_path("assets/app.ico")
+        icon_file = resource_path("assets/app.ico")
         if icon_file.exists():
             try:
                 self.root.iconbitmap(str(icon_file))
@@ -180,7 +167,7 @@ class SshUpdaterApp:
             highlightbackground=BORDER,
         )
         rail.grid(row=0, column=0, sticky="nsew")
-        rail.grid_rowconfigure(4, weight=1)
+        rail.grid_rowconfigure(5, weight=1)
         rail.grid_columnconfigure(0, weight=1)
 
         # Brand Header
@@ -207,6 +194,17 @@ class SshUpdaterApp:
             padx=7,
             pady=1,
         ).pack(side="left")
+
+        self.lbl_update_badge = tk.Label(
+            badge_row,
+            text="",
+            bg=BG_SUCCESS,
+            fg=FG_SUCCESS,
+            font=FONT_SMALL_BOLD,
+            padx=6,
+            pady=1,
+            cursor="hand2",
+        )
 
         # Navigation Buttons
         tk.Label(
@@ -238,7 +236,18 @@ class SshUpdaterApp:
             pady=9,
             anchor="w",
         )
-        self.btn_nav_hist.grid(row=3, column=0, sticky="ew")
+        self.btn_nav_hist.grid(row=3, column=0, sticky="ew", pady=(0, 6))
+
+        self.btn_nav_settings = make_button(
+            rail,
+            "  Settings",
+            self._on_open_settings,
+            variant="nav",
+            padx=10,
+            pady=9,
+            anchor="w",
+        )
+        self.btn_nav_settings.grid(row=4, column=0, sticky="ew")
 
         # Bottom Settings Card
         footer = tk.Frame(
@@ -249,7 +258,7 @@ class SshUpdaterApp:
             highlightthickness=1,
             highlightbackground=BORDER,
         )
-        footer.grid(row=5, column=0, sticky="ew")
+        footer.grid(row=6, column=0, sticky="ew")
         footer.grid_columnconfigure(0, weight=1)
 
         tk.Label(
@@ -1034,6 +1043,18 @@ class SshUpdaterApp:
             )
             self.btn_reboot.configure(state="normal" if can_reboot else "disabled")
 
+    def _start_update_check(self) -> None:
+        def check_worker() -> None:
+            found = check_latest_release(APP_VERSION)
+            if found is not None:
+                self.ui_queue.put(("update_available", found[0], found[1]))
+
+        threading.Thread(target=check_worker, daemon=True).start()
+
+    def _on_open_settings(self) -> None:
+        dlg = SettingsDialog(self.root, self.db)
+        self.root.wait_window(dlg)
+
     def _on_manage_groups(self) -> None:
         if self.is_running:
             return
@@ -1087,7 +1108,7 @@ class SshUpdaterApp:
         self.root.wait_window(dlg)
         if dlg.result is None:
             return
-        alias, pw, enabled, notes, distro_key, group_name, autoremove = dlg.result
+        alias, pw, enabled, notes, distro_key, group_name, autoremove, security_only, health_cmd = dlg.result
         try:
             self.db.add_server(
                 alias=alias,
@@ -1097,6 +1118,8 @@ class SshUpdaterApp:
                 distro=distro_key,
                 group_name=group_name,
                 autoremove=autoremove,
+                security_only=security_only,
+                health_check_cmd=health_cmd,
             )
             self._reload_servers_table()
         except Exception as exc:
@@ -1112,7 +1135,7 @@ class SshUpdaterApp:
         self.root.wait_window(dlg)
         if dlg.result is None:
             return
-        alias, pw, enabled, notes, distro_key, group_name, autoremove = dlg.result
+        alias, pw, enabled, notes, distro_key, group_name, autoremove, security_only, health_cmd = dlg.result
         try:
             self.db.update_server(
                 server_id=selected.id,
@@ -1123,6 +1146,8 @@ class SshUpdaterApp:
                 distro=distro_key,
                 group_name=group_name,
                 autoremove=autoremove,
+                security_only=security_only,
+                health_check_cmd=health_cmd,
             )
             self._reload_servers_table()
         except Exception as exc:
@@ -1204,7 +1229,7 @@ class SshUpdaterApp:
         def worker() -> None:
             ok, msg, detected = self.runner.test_connection(
                 target=selected,
-                on_output=lambda line: self.ui_queue.put(("log", _scrub_secret(line, selected.sudo_password), "normal")),
+                on_output=lambda line: self.ui_queue.put(("log", scrub_secret(line, selected.sudo_password), "normal")),
                 cancel_event=self.cancel_event,
             )
             self.ui_queue.put(("test_done", selected.alias, ok, msg, detected))
@@ -1228,7 +1253,6 @@ class SshUpdaterApp:
         self.active_workers = workers
         self._refresh_buttons()
 
-        batch_id = datetime.now().strftime("%Y%m%d-%H%M%S")
         mode_label = "check-only" if check_only else "update"
         self._set_banner(
             f"Starting {mode_label} for {total} server(s) (parallel={workers})...",
@@ -1237,89 +1261,39 @@ class SshUpdaterApp:
             ACCENT_INFO,
         )
         self._append_log(
-            f"\n=== Starting {mode_label} batch {batch_id} for {total} server(s) (workers={workers}) ===\n",
+            f"\n=== Starting {mode_label} batch for {total} server(s) (workers={workers}) ===\n",
             "info",
         )
 
-        def run_one(idx: int, target: ServerTarget) -> None:
-            if self.cancel_event.is_set():
-                return
+        def on_server_start(idx: int, count: int, target: ServerTarget) -> None:
+            self.ui_queue.put(("log", f"\n--- [{idx + 1}/{count}] {target.alias} ---\n", "info"))
 
-            started_at = _now_str()
-            t0 = time.monotonic()
-            server_lines: list[str] = []
+        def on_output(target: ServerTarget, clean_line: str) -> None:
+            ui_line = f"[{target.alias}] {clean_line}" if (workers > 1 and clean_line.strip()) else clean_line
+            self.ui_queue.put(("log", ui_line, "normal"))
 
-            self.ui_queue.put(("log", f"\n--- [{idx + 1}/{total}] {target.alias} ---\n", "info"))
+        def on_stage(idx: int, alias: str, count: int, stage: str) -> None:
+            self.ui_queue.put(("server_stage", idx, alias, count, stage))
 
-            def on_output(line: str, buf=server_lines, secret=target.sudo_password, alias=target.alias) -> None:
-                clean_line = _scrub_secret(line, secret)
-                buf.append(clean_line)
-                ui_line = f"[{alias}] {clean_line}" if (workers > 1 and clean_line.strip()) else clean_line
-                self.ui_queue.put(("log", ui_line, "normal"))
-
-            result = self.runner.run_server(
-                target=target,
-                on_output=on_output,
-                on_stage=lambda stage, i=idx, a=target.alias: self.ui_queue.put(
-                    ("server_stage", i, a, total, stage)
-                ),
-                cancel_event=self.cancel_event,
-                check_only=check_only,
-                autoremove=target.autoremove,
-            )
-
-            finished_at = _now_str()
-            duration_sec = round(time.monotonic() - t0, 2)
-
-            if result.cancelled:
-                db_status = "cancelled"
-            elif not result.success:
-                db_status = "error"
-            elif check_only:
-                db_status = "updates_available" if result.updates_found > 0 else "up_to_date"
-            elif result.upgraded:
-                db_status = "upgraded"
-            else:
-                db_status = "up_to_date"
-
-            output_log = _scrub_secret("".join(server_lines), target.sudo_password)
-            self.db.record_run(
-                RunLogEntry(
-                    alias=target.alias,
-                    action="check" if check_only else "update",
-                    batch_id=batch_id,
-                    started_at=started_at,
-                    finished_at=finished_at,
-                    duration_sec=duration_sec,
-                    status=db_status,
-                    success=result.success,
-                    updates_found=result.updates_found,
-                    upgraded=result.upgraded,
-                    reboot_required=result.reboot_required,
-                    reboot_packages=list(result.reboot_packages),
-                    error_message=_scrub_secret(result.error_message, target.sudo_password),
-                    output_log=output_log,
-                )
-            )
-            self.db.update_server_last_run(
-                alias=target.alias,
-                status=db_status,
-                updates_found=result.updates_found,
-                reboot_required=result.reboot_required,
-                reboot_packages=list(result.reboot_packages),
-                finished_at=finished_at,
-            )
-
+        def on_server_done(result: ServerRunResult, _status: str, finished_at: str) -> None:
             self.ui_queue.put(("server_done", result, finished_at))
 
         def coordinator() -> None:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = [pool.submit(run_one, idx, target) for idx, target in enumerate(targets)]
-                for fut in as_completed(futures):
-                    try:
-                        fut.result()
-                    except Exception as exc:
-                        self.ui_queue.put(("log", f"\n[INTERNAL ERROR] {exc}\n", "error"))
+            try:
+                run_batch(
+                    targets=targets,
+                    db=self.db,
+                    runner=self.runner,
+                    workers=workers,
+                    check_only=check_only,
+                    cancel_event=self.cancel_event,
+                    on_server_start=on_server_start,
+                    on_output=on_output,
+                    on_stage=on_stage,
+                    on_server_done=on_server_done,
+                )
+            except Exception as exc:
+                self.ui_queue.put(("log", f"\n[INTERNAL ERROR] {exc}\n", "error"))
 
             self.ui_queue.put(("all_done", self.cancel_event.is_set(), check_only, total))
 
@@ -1358,7 +1332,7 @@ class SshUpdaterApp:
             lines: list[str] = []
 
             def on_output(line: str) -> None:
-                clean_line = _scrub_secret(line, selected.sudo_password)
+                clean_line = scrub_secret(line, selected.sudo_password)
                 lines.append(clean_line)
                 self.ui_queue.put(("log", clean_line, "normal"))
 
@@ -1381,8 +1355,8 @@ class SshUpdaterApp:
                     duration_sec=duration_sec,
                     status=status,
                     success=ok,
-                    error_message="" if ok else _scrub_secret(msg, selected.sudo_password),
-                    output_log=_scrub_secret("".join(lines), selected.sudo_password),
+                    error_message="" if ok else scrub_secret(msg, selected.sudo_password),
+                    output_log=scrub_secret("".join(lines), selected.sudo_password),
                 )
             )
             if ok:
@@ -1406,6 +1380,7 @@ class SshUpdaterApp:
             "updating": "Checking for updates...",
             "upgrading": "Installing updates...",
             "checking_reboot": "Checking reboot status...",
+            "health_check": "Running health check...",
         }
         label = stage_labels.get(stage, stage)
         if self.active_workers > 1:
@@ -1554,6 +1529,15 @@ class SshUpdaterApp:
         self._refresh_history_tab()
         self._refresh_buttons()
 
+        if not cancelled and self.run_results:
+            cfg = load_notification_config(self.db)
+            if cfg.desktop_enabled or cfg.webhook_type != "none":
+                snapshot = list(self.run_results.values())
+                threading.Thread(
+                    target=lambda: notify_batch_summary(cfg, snapshot, check_only=check_only),
+                    daemon=True,
+                ).start()
+
     def _handle_test_done(self, alias: str, ok: bool, msg: str, _detected: str) -> None:
         self.is_running = False
         row_id = self.row_by_alias.get(alias)
@@ -1602,6 +1586,15 @@ class SshUpdaterApp:
         self._refresh_history_tab()
         self._refresh_buttons()
 
+        if not cancelled and self.run_results:
+            cfg = load_notification_config(self.db)
+            if cfg.desktop_enabled or cfg.webhook_type != "none":
+                snapshot = list(self.run_results.values())
+                threading.Thread(
+                    target=lambda: notify_batch_summary(cfg, snapshot, check_only=check_only),
+                    daemon=True,
+                ).start()
+
     def _poll_queue(self) -> None:
         try:
             while True:
@@ -1619,6 +1612,11 @@ class SshUpdaterApp:
                     self._handle_test_done(item[1], item[2], item[3], item[4])
                 elif kind == "reboot_done":
                     self._handle_reboot_done(item[1], item[2], item[3], item[4])
+                elif kind == "update_available":
+                    tag, url = item[1], item[2]
+                    self.lbl_update_badge.configure(text=f"Update {tag}")
+                    self.lbl_update_badge.bind("<Button-1>", lambda _e, u=url: webbrowser.open(u))
+                    self.lbl_update_badge.pack(side="left", padx=(6, 0))
         except queue.Empty:
             pass
         self._after_id = self.root.after(50, self._poll_queue)
@@ -1647,5 +1645,7 @@ def create_app(
 
 
 if __name__ == "__main__":
+    if "--headless" in sys.argv[1:]:
+        raise SystemExit(run_cli(sys.argv[1:]))
     app_root = create_app(auto_start=True)
     app_root.mainloop()
