@@ -230,6 +230,54 @@ class TestCliAndMaintenance(unittest.TestCase):
             self.assertEqual(data_warn["summary"]["warning"], 1)
             self.assertEqual(data_warn["summary"]["alerts"], 1)
 
+    def test_security_audit_cli_json_and_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "audit_cli.db"
+            db = DatabaseStore(db_path)
+            db.add_server("web1", "pw", enabled=True)
+
+            proc_high = FakePopenProcess(
+                lines=[
+                    b"__AUDIT_FW__:inactive\n",
+                    b"__AUDIT_PORTS__:22,80\n",
+                    b"__AUDIT_SSHD_ROOT__:yes\n",
+                    b"__AUDIT_SSHD_PASS__:no\n",
+                    b"__AUDIT_F2B__:active\n",
+                    b"__AUDIT_FAILED_LOGINS__:0\n",
+                ],
+                exit_code=0,
+            )
+            buf_high = io.StringIO()
+            with redirect_stdout(buf_high):
+                code_high = run_cli(
+                    ["--headless", "--security-audit", "--db", str(db_path), "--json"],
+                    runner=SshAliasRunner(popen_factory=lambda *_a, **_kw: proc_high),
+                )
+            self.assertEqual(code_high, 1)
+            data_high = json.loads(buf_high.getvalue())
+            self.assertEqual(data_high["mode"], "security_audit")
+            self.assertEqual(data_high["summary"]["high"], 1)
+
+            proc_low = FakePopenProcess(
+                lines=[
+                    b"__AUDIT_FW__:active\n",
+                    b"__AUDIT_PORTS__:22\n",
+                    b"__AUDIT_SSHD_ROOT__:no\n",
+                    b"__AUDIT_SSHD_PASS__:no\n",
+                    b"__AUDIT_F2B__:active\n",
+                    b"__AUDIT_FAILED_LOGINS__:0\n",
+                ],
+                exit_code=0,
+            )
+            buf_low = io.StringIO()
+            with redirect_stdout(buf_low):
+                code_low = run_cli(
+                    ["--headless", "--security-audit", "--db", str(db_path), "--json"],
+                    runner=SshAliasRunner(popen_factory=lambda *_a, **_kw: proc_low),
+                )
+            self.assertEqual(code_low, 0)
+            self.assertEqual(json.loads(buf_low.getvalue())["summary"]["low"], 1)
+
 
 class TestDesktopUI(unittest.TestCase):
     def test_fleet_preview_skips_table_headers(self) -> None:

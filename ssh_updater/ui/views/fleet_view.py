@@ -292,6 +292,10 @@ class FleetView:
             items.append(("Open SSH Terminal", lambda a=alias: self._server_actions["open_terminal"](a)))
         if "inspect_services" in self._server_actions:
             items.append(("Inspect Services...", lambda a=alias: self._server_actions["inspect_services"](a)))
+        if "inspect_docker" in self._server_actions:
+            items.append(("Inspect Docker...", lambda a=alias: self._server_actions["inspect_docker"](a)))
+        if "file_transfer" in self._server_actions:
+            items.append(("Transfer File (SCP)...", lambda a=alias: self._server_actions["file_transfer"](a)))
         if items and "copy_alias" in self._server_actions:
             items.append(None)
         if "copy_alias" in self._server_actions:

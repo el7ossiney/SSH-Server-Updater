@@ -4,7 +4,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from ssh_updater.domain.distros import get_distro, get_distro_by_label, list_distro_labels
-from ssh_updater.infrastructure.ssh_config_parser import SshConfigHost
+from ssh_updater.infrastructure.ssh_config_parser import SshConfigHost, format_endpoint_summary
 from ssh_updater.ui.dialogs.common import center_dialog, merge_groups
 from ssh_updater.ui.theme import (
     BG_CANVAS,
@@ -102,7 +102,7 @@ class ImportSshConfigDialog(tk.Toplevel):
         for host in self.discovered:
             already = host.alias in self.existing_aliases
             var = tk.BooleanVar(value=not already)
-            detail = f"{host.user + '@' if host.user else ''}{host.hostname}" if host.hostname else ""
+            detail = format_endpoint_summary(host)
             label = f"{host.alias}  ({detail})" if detail else host.alias
             if already:
                 label = f"{label}  [already saved]"

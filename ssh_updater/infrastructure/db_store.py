@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 
 from ssh_updater.domain.distros import get_distro, parse_exclude_packages
-from ssh_updater.domain.models import CommandSnippet, RunLogEntry, ServerTarget
+from ssh_updater.domain.models import CommandSnippet, RunLogEntry, ServerHealthSnapshot, ServerTarget
 from ssh_updater.infrastructure.db_schema import SCHEMA_SQL, init_schema
 from ssh_updater.infrastructure.env_loader import load_targets
 from ssh_updater.infrastructure.log_exporters import (
@@ -676,3 +676,141 @@ class DatabaseStore:
                     """,
                     (key, enc),
                 )
+
+    def get_health_alert_states(self) -> dict[str, tuple[str, str]]:
+        """Return persisted alert deduplication map: alias -> (last_severity, last_notified_at)."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT alias, last_severity, last_notified_at FROM health_alert_state"
+            ).fetchall()
+        return {
+            str(r["alias"]): (str(r["last_severity"]), str(r["last_notified_at"] or ""))
+            for r in rows
+        }
+
+    def upsert_health_alert_state(self, alias: str, severity: str, notified_at: str) -> None:
+        """Persist latest health alert state for deduplication and recovery detection."""
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO health_alert_state (alias, last_severity, last_notified_at, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(alias) DO UPDATE SET
+                        last_severity = excluded.last_severity,
+                        last_notified_at = excluded.last_notified_at,
+                        updated_at = excluded.updated_at
+                    """,
+                    (alias, severity, notified_at, _now_str()),
+                )
+
+    def record_health_snapshot(self, snap: ServerHealthSnapshot) -> int:
+        """Persist a ServerHealthSnapshot record in health_logs and return its row ID."""
+        checked_at = snap.checked_at or _now_str()
+        with closing(self._connect()) as conn:
+            with conn:
+                cur = conn.execute(
+                    """
+                    INSERT INTO health_logs (
+                        alias, checked_at, success, os_name, kernel, uptime,
+                        disk_used_pct, disk_free, mem_used_pct, mem_summary,
+                        load_avg, ssl_min_days, ssl_summary, error_message
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        snap.alias,
+                        checked_at,
+                        1 if snap.success else 0,
+                        snap.os_name,
+                        snap.kernel,
+                        snap.uptime,
+                        int(snap.disk_used_pct),
+                        snap.disk_free,
+                        int(snap.mem_used_pct),
+                        snap.mem_summary,
+                        snap.load_avg,
+                        snap.ssl_min_days,
+                        snap.ssl_summary,
+                        snap.error_message,
+                    ),
+                )
+                return int(cur.lastrowid)
+
+    def list_health_history(self, alias: str, limit: int = 30) -> list[ServerHealthSnapshot]:
+        """Return recent ServerHealthSnapshot records for an alias (newest first)."""
+        clean_alias = (alias or "").strip()
+        if not clean_alias:
+            return []
+        bounded = max(1, min(int(limit), 500))
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM health_logs
+                WHERE alias = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (clean_alias, bounded),
+            ).fetchall()
+        return [
+            ServerHealthSnapshot(
+                alias=str(r["alias"]),
+                success=bool(r["success"]),
+                os_name=str(r["os_name"] or ""),
+                kernel=str(r["kernel"] or ""),
+                uptime=str(r["uptime"] or ""),
+                disk_used_pct=int(r["disk_used_pct"]),
+                disk_free=str(r["disk_free"] or ""),
+                mem_used_pct=int(r["mem_used_pct"]),
+                mem_summary=str(r["mem_summary"] or ""),
+                load_avg=str(r["load_avg"] or ""),
+                ssl_min_days=r["ssl_min_days"],
+                ssl_summary=str(r["ssl_summary"] or ""),
+                error_message=str(r["error_message"] or ""),
+                checked_at=str(r["checked_at"] or ""),
+            )
+            for r in rows
+        ]
+
+    def get_health_deltas(self, days: int = 7) -> dict[str, tuple[int | None, int | None]]:
+        """Compute (disk_delta_pct, mem_delta_pct) per alias over the past `days` window."""
+        cutoff = (datetime.now() - timedelta(days=max(1, int(days)))).strftime("%Y-%m-%d %H:%M:%S")
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT alias, disk_used_pct, mem_used_pct
+                FROM health_logs
+                WHERE success = 1 AND checked_at >= ?
+                ORDER BY id ASC
+                """,
+                (cutoff,),
+            ).fetchall()
+
+        grouped: dict[str, list[tuple[int, int]]] = {}
+        for r in rows:
+            grouped.setdefault(str(r["alias"]), []).append(
+                (int(r["disk_used_pct"]), int(r["mem_used_pct"]))
+            )
+
+        deltas: dict[str, tuple[int | None, int | None]] = {}
+        for alias, pts in grouped.items():
+            if len(pts) < 2:
+                continue
+            d0, m0 = pts[0]
+            d1, m1 = pts[-1]
+            disk_d = (d1 - d0) if (d0 >= 0 and d1 >= 0) else None
+            mem_d = (m1 - m0) if (m0 >= 0 and m1 >= 0) else None
+            deltas[alias] = (disk_d, mem_d)
+        return deltas
+
+    def prune_health_logs_older_than(self, days: int) -> int:
+        """Delete health_logs older than `days` days (0 removes all)."""
+        keep_days = max(0, int(days))
+        with closing(self._connect()) as conn:
+            with conn:
+                if keep_days == 0:
+                    cur = conn.execute("DELETE FROM health_logs")
+                else:
+                    cutoff = (datetime.now() - timedelta(days=keep_days)).strftime("%Y-%m-%d %H:%M:%S")
+                    cur = conn.execute("DELETE FROM health_logs WHERE checked_at < ?", (cutoff,))
+                return int(cur.rowcount)

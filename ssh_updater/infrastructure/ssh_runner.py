@@ -12,11 +12,23 @@ from ssh_updater.domain.distros import (
     build_test_connection_script,
     build_update_script,
 )
+from ssh_updater.domain.docker import (
+    DockerSnapshot,
+    build_docker_inspect_script,
+    build_docker_logs_script,
+    build_docker_restart_script,
+    parse_docker_output,
+)
 from ssh_updater.domain.models import (
     FleetCommandResult,
     ServerHealthSnapshot,
     ServerRunResult,
     ServerTarget,
+)
+from ssh_updater.domain.security_audit import (
+    ServerSecurityAudit,
+    build_security_audit_script,
+    parse_security_audit_output,
 )
 from ssh_updater.domain.services import (
     DEFAULT_MONITORED_SERVICES,
@@ -75,6 +87,13 @@ class SshAliasRunner:
         self.server_alive_interval = norm.server_alive_interval
 
     def _build_ssh_command(self, alias: str, remote_cmd: str) -> list[str]:
+        clean_alias = (alias or "").strip()
+        if (
+            not clean_alias
+            or clean_alias.startswith("-")
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean_alias)
+        ):
+            raise ValueError("Invalid SSH alias.")
         cmd = [
             self.ssh_executable,
             "-T",
@@ -94,11 +113,13 @@ class SshAliasRunner:
                     "ServerAliveCountMax=3",
                 ]
             )
-        cmd.extend(["--", alias, remote_cmd])
+        cmd.extend(["--", clean_alias, remote_cmd])
         return cmd
 
     @staticmethod
     def _wrap_remote_command(script_or_cmd: str, sudo_password: str, shell_wrap: bool) -> str:
+        if shell_wrap and "'" in script_or_cmd:
+            raise ValueError("Shell-wrapped remote script must not contain single quotes.")
         inner = f"sh -c '{script_or_cmd}'" if shell_wrap else script_or_cmd
         if sudo_password:
             return f"sudo -S -k -p '' {inner}"
@@ -825,3 +846,195 @@ class SshAliasRunner:
                 output_text.strip() or f"Restart failed with exit code {exit_code}."
             )
         return True, f"Service '{service_name.strip()}' restarted successfully ({output_text.strip() or 'active'})."
+
+    def inspect_docker(
+        self,
+        target: ServerTarget,
+        cancel_event: threading.Event,
+    ) -> DockerSnapshot:
+        """Inspect Docker containers on a target server."""
+        alias = target.alias.strip()
+        if not alias:
+            return DockerSnapshot(alias=alias, success=False, error_message="Empty SSH alias.")
+        if cancel_event.is_set():
+            return DockerSnapshot(alias=alias, success=False, error_message="Operation cancelled.")
+
+        script = build_docker_inspect_script()
+        if target.sudo_password:
+            remote_cmd = self._wrap_remote_command(script, target.sudo_password, shell_wrap=True)
+            stdin_secret = target.sudo_password
+        else:
+            remote_cmd = f"sh -c '{script}'"
+            stdin_secret = ""
+        cmd = self._build_ssh_command(alias, remote_cmd)
+
+        def run_attempt() -> tuple[bool, int, str, DockerSnapshot]:
+            lines: list[str] = []
+
+            def handle_line(line: str) -> None:
+                lines.append(scrub_secret(line, target.sudo_password))
+
+            try:
+                exit_code = self._run_process(cmd, stdin_secret, handle_line, cancel_event)
+            except Exception as exc:
+                snap = DockerSnapshot(alias=alias, success=False, error_message=f"Failed to start ssh: {exc}")
+                return False, 1, "", snap
+
+            raw = scrub_secret("".join(lines), target.sudo_password)
+            if cancel_event.is_set():
+                return False, exit_code, raw, DockerSnapshot(
+                    alias=alias, success=False, error_message="Operation cancelled."
+                )
+            err = classify_error(raw, exit_code) if exit_code != 0 else ""
+            snap = parse_docker_output(alias, raw, exit_code, error_message=err)
+            return exit_code != 0, exit_code, raw, snap
+
+        return self._run_with_transient_retry(run_attempt, cancel_event)
+
+    def fetch_docker_logs(
+        self,
+        target: ServerTarget,
+        container_name: str,
+        cancel_event: threading.Event,
+        lines: int = 50,
+    ) -> tuple[bool, str]:
+        """Fetch last N lines of docker logs for a validated container."""
+        alias = target.alias.strip()
+        if not alias:
+            return False, "Empty SSH alias."
+        try:
+            script = build_docker_logs_script(container_name, lines=lines)
+        except ValueError as exc:
+            return False, str(exc)
+
+        if target.sudo_password:
+            remote_cmd = self._wrap_remote_command(script, target.sudo_password, shell_wrap=True)
+            stdin_secret = target.sudo_password
+        else:
+            remote_cmd = f"sh -c '{script}'"
+            stdin_secret = ""
+        cmd = self._build_ssh_command(alias, remote_cmd)
+        captured: list[str] = []
+        try:
+            exit_code = self._run_process(
+                cmd,
+                stdin_secret,
+                lambda ln: captured.append(scrub_secret(ln, target.sudo_password)),
+                cancel_event,
+            )
+        except Exception as exc:
+            return False, f"Failed to start ssh: {exc}"
+
+        output_text = scrub_secret("".join(captured), target.sudo_password)
+        if cancel_event.is_set():
+            return False, "Operation cancelled."
+        if exit_code != 0:
+            return False, output_text.strip() or classify_error(output_text, exit_code)
+        return True, output_text or "(No Docker log output for this container.)"
+
+    def restart_docker_container(
+        self,
+        target: ServerTarget,
+        container_name: str,
+        cancel_event: threading.Event,
+    ) -> tuple[bool, str]:
+        """Restart a validated Docker container and return (ok, message)."""
+        alias = target.alias.strip()
+        if not alias:
+            return False, "Empty SSH alias."
+        try:
+            script = build_docker_restart_script(container_name)
+        except ValueError as exc:
+            return False, str(exc)
+
+        if target.sudo_password:
+            remote_cmd = self._wrap_remote_command(script, target.sudo_password, shell_wrap=True)
+            stdin_secret = target.sudo_password
+        else:
+            remote_cmd = f"sh -c '{script}'"
+            stdin_secret = ""
+        cmd = self._build_ssh_command(alias, remote_cmd)
+        captured: list[str] = []
+        try:
+            exit_code = self._run_process(
+                cmd,
+                stdin_secret,
+                lambda ln: captured.append(scrub_secret(ln, target.sudo_password)),
+                cancel_event,
+            )
+        except Exception as exc:
+            return False, f"Failed to start ssh: {exc}"
+
+        output_text = scrub_secret("".join(captured), target.sudo_password)
+        if cancel_event.is_set():
+            return False, "Restart cancelled."
+        if exit_code != 0:
+            return False, classify_error(output_text, exit_code) if is_ssh_or_sudo_auth_error(output_text) else (
+                output_text.strip() or f"Docker restart failed with exit code {exit_code}."
+            )
+        return True, f"Container '{container_name.strip()}' restarted successfully."
+
+    def collect_security_audit(
+        self,
+        target: ServerTarget,
+        cancel_event: threading.Event,
+    ) -> ServerSecurityAudit:
+        """Collect a read-only security posture audit snapshot from one server."""
+        alias = target.alias.strip()
+        checked_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if not alias:
+            return ServerSecurityAudit(
+                alias=alias, success=False, risk_level="offline", error_message="Empty SSH alias.", checked_at=checked_at
+            )
+        if cancel_event.is_set():
+            return ServerSecurityAudit(
+                alias=alias, success=False, risk_level="offline", error_message="Audit cancelled.", checked_at=checked_at
+            )
+
+        script = build_security_audit_script()
+        if target.sudo_password:
+            remote_cmd = self._wrap_remote_command(script, target.sudo_password, shell_wrap=True)
+            stdin_secret = target.sudo_password
+        else:
+            remote_cmd = f"sh -c '{script}'"
+            stdin_secret = ""
+        cmd = self._build_ssh_command(alias, remote_cmd)
+
+        def run_attempt() -> tuple[bool, int, str, ServerSecurityAudit]:
+            lines: list[str] = []
+
+            def handle_line(line: str) -> None:
+                lines.append(scrub_secret(line, target.sudo_password))
+
+            try:
+                exit_code = self._run_process(cmd, stdin_secret, handle_line, cancel_event)
+            except Exception as exc:
+                audit = ServerSecurityAudit(
+                    alias=alias,
+                    success=False,
+                    risk_level="offline",
+                    error_message=f"Failed to start ssh: {exc}",
+                    checked_at=checked_at,
+                )
+                return False, 1, "", audit
+
+            raw = scrub_secret("".join(lines), target.sudo_password)
+            if cancel_event.is_set():
+                return False, exit_code, raw, ServerSecurityAudit(
+                    alias=alias,
+                    success=False,
+                    risk_level="offline",
+                    error_message="Audit cancelled.",
+                    checked_at=checked_at,
+                )
+            err = classify_error(raw, exit_code) if exit_code != 0 else ""
+            audit = parse_security_audit_output(
+                alias=alias,
+                stdout=raw,
+                exit_code=exit_code,
+                checked_at=checked_at,
+                error_message=err,
+            )
+            return exit_code != 0, exit_code, raw, audit
+
+        return self._run_with_transient_retry(run_attempt, cancel_event)

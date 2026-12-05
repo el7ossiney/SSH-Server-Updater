@@ -7,7 +7,11 @@ from typing import Callable
 from ssh_updater.domain.distros import get_distro
 from ssh_updater.domain.models import ServerRunResult, ServerTarget
 from ssh_updater.infrastructure.db_store import DatabaseStore
-from ssh_updater.infrastructure.ssh_config_parser import parse_ssh_config_hosts
+from ssh_updater.infrastructure.ssh_config_parser import (
+    SshConfigHost,
+    format_endpoint_summary,
+    parse_ssh_config_hosts,
+)
 from ssh_updater.ui.dialogs import ImportSshConfigDialog, ManageGroupsDialog, ServerDialog
 from ssh_updater.ui.theme import (
     ACCENT_INFO,
@@ -60,9 +64,11 @@ class DashboardView:
 
         self.servers: list[ServerTarget] = []
         self.row_by_alias: dict[str, str] = {}
+        self._ssh_hosts_by_alias: dict[str, SshConfigHost] = {}
         self.var_group_filter = tk.StringVar(value="All Groups")
         self.var_server_search = tk.StringVar(value="")
         self.var_status_filter = tk.StringVar(value="All")
+        self.var_ssh_meta = tk.StringVar(value="Select a server to inspect ~/.ssh/config endpoint & ProxyJump details.")
 
         self._build(parent)
 
@@ -257,6 +263,15 @@ class DashboardView:
         tree_scroll.grid(row=0, column=1, sticky="ns")
         self.tree.configure(yscrollcommand=tree_scroll.set)
 
+        tk.Label(
+            table_card,
+            textvariable=self.var_ssh_meta,
+            bg=BG_SURFACE,
+            fg=FG_MUTED,
+            font=FONT_SMALL,
+            anchor="w",
+        ).grid(row=2, column=0, sticky="ew", pady=(6, 0))
+
         term_card = make_card(paned, padx=12, pady=10, bg=BG_SURFACE)
         term_card.grid_rowconfigure(1, weight=1)
         term_card.grid_columnconfigure(0, weight=1)
@@ -325,6 +340,10 @@ class DashboardView:
             items.append(("Run Selected", lambda: self._batch_actions["run_selected"]()))
         if "inspect_services" in self._server_actions:
             items.append(("Inspect Services...", lambda a=alias: self._server_actions["inspect_services"](a)))
+        if "inspect_docker" in self._server_actions:
+            items.append(("Inspect Docker...", lambda a=alias: self._server_actions["inspect_docker"](a)))
+        if "file_transfer" in self._server_actions:
+            items.append(("Transfer File (SCP)...", lambda a=alias: self._server_actions["file_transfer"](a)))
         items.append(None)
         if not self._is_running():
             items.append(("Edit Server", self._on_edit_server))
@@ -376,7 +395,15 @@ class DashboardView:
         self.log_text.delete("1.0", tk.END)
         self.log_text.configure(state="disabled")
 
+    def ssh_endpoint_for(self, alias: str) -> str:
+        host = self._ssh_hosts_by_alias.get(alias)
+        return format_endpoint_summary(host) if host is not None else ""
+
     def reload_servers_table(self) -> None:
+        try:
+            self._ssh_hosts_by_alias = {h.alias: h for h in parse_ssh_config_hosts()}
+        except Exception:
+            self._ssh_hosts_by_alias = {}
         groups = ["All Groups", *self.db.list_groups()]
         self.combo_group_filter.configure(values=groups)
         selected_group = self.var_group_filter.get()
@@ -512,6 +539,15 @@ class DashboardView:
 
         selected_list = self.selected_servers()
         single_selected = selected_list[0] if len(selected_list) == 1 else None
+        if single_selected is not None:
+            ep = self.ssh_endpoint_for(single_selected.alias)
+            self.var_ssh_meta.set(
+                f"SSH Target [{single_selected.alias}]: {ep}" if ep else f"SSH Target [{single_selected.alias}]: (no ~/.ssh/config metadata)"
+            )
+        elif len(selected_list) > 1:
+            self.var_ssh_meta.set(f"Selected {len(selected_list)} servers.")
+        else:
+            self.var_ssh_meta.set("Select a server to inspect ~/.ssh/config endpoint & ProxyJump details.")
         single_state = "normal" if single_selected else "disabled"
         self.btn_run_selected.configure(state="normal" if selected_list else "disabled")
         self.btn_test_conn.configure(state=single_state)

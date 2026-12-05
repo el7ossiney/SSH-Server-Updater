@@ -14,6 +14,20 @@ class SshConfigHost:
     alias: str
     hostname: str = ""
     user: str = ""
+    port: str = ""
+    proxy_jump: str = ""
+
+
+def format_endpoint_summary(host: SshConfigHost) -> str:
+    """Format `user@hostname:port via proxy_jump` summary when metadata is present."""
+    endpoint = f"{host.user + '@' if host.user else ''}{host.hostname}" if host.hostname else ""
+    if endpoint and host.port and host.port != "22":
+        endpoint = f"{endpoint}:{host.port}"
+    elif not endpoint and host.port and host.port != "22":
+        endpoint = f"port {host.port}"
+    if host.proxy_jump:
+        return f"{endpoint} via {host.proxy_jump}".strip() if endpoint else f"via {host.proxy_jump}"
+    return endpoint
 
 
 def _strip_comment(line: str) -> str:
@@ -127,6 +141,18 @@ def _parse_file(
                 for entry in current_entries:
                     if not entry.user:
                         entry.user = first_val[0]
+        elif directive == "port" and current_entries:
+            first_val = _tokenize_values(value)
+            if first_val:
+                for entry in current_entries:
+                    if not entry.port:
+                        entry.port = first_val[0]
+        elif directive == "proxyjump" and current_entries:
+            first_val = _tokenize_values(value)
+            if first_val:
+                for entry in current_entries:
+                    if not entry.proxy_jump:
+                        entry.proxy_jump = first_val[0]
 
 
 def parse_ssh_config_hosts(config_path: Path | None = None) -> list[SshConfigHost]:

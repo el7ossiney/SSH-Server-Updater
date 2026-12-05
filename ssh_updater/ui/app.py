@@ -14,7 +14,13 @@ from ssh_updater.infrastructure.db_store import DatabaseStore
 from ssh_updater.infrastructure.ssh_runner import SshAliasRunner
 from ssh_updater.infrastructure.terminal_launcher import open_ssh_terminal
 from ssh_updater.ui.batch_controller import BatchController
-from ssh_updater.ui.dialogs import ScheduleDialog, ServicesDialog, SettingsDialog
+from ssh_updater.ui.dialogs import (
+    DockerDialog,
+    FileTransferDialog,
+    ScheduleDialog,
+    ServicesDialog,
+    SettingsDialog,
+)
 from ssh_updater.ui.theme import (
     ACCENT_INFO,
     BG_CANVAS,
@@ -354,6 +360,8 @@ class SshUpdaterApp:
         server_actions = {
             "open_terminal": self._open_ssh_terminal,
             "inspect_services": self._open_services_dialog,
+            "inspect_docker": self._open_docker_dialog,
+            "file_transfer": self._open_file_transfer_dialog,
             "copy_alias": self._copy_alias,
         }
         self.dashboard_view = DashboardView(
@@ -426,6 +434,7 @@ class SshUpdaterApp:
             set_running=self._set_running,
             set_banner=self._set_banner,
             server_actions=server_actions,
+            db=self.db,
         )
 
     def _open_ssh_terminal(self, alias: str) -> None:
@@ -441,6 +450,26 @@ class SshUpdaterApp:
             self._set_banner(f"Server '{alias}' not found in database.", BG_WARNING, FG_WARNING, ACCENT_INFO)
             return
         dlg = ServicesDialog(self.root, target, self.runner)
+        self.root.wait_window(dlg)
+
+    def _open_docker_dialog(self, alias: str) -> None:
+        target = next((s for s in self.db.list_servers(only_enabled=False) if s.alias == alias), None)
+        if target is None:
+            self._set_banner(f"Server '{alias}' not found in database.", BG_WARNING, FG_WARNING, ACCENT_INFO)
+            return
+        dlg = DockerDialog(self.root, target, self.runner)
+        self.root.wait_window(dlg)
+
+    def _open_file_transfer_dialog(self, alias: str) -> None:
+        selected = self.dashboard_view.selected_servers() if self.active_view == "dashboard" else []
+        targets = selected if any(s.alias == alias for s in selected) and len(selected) > 1 else []
+        if not targets:
+            target = next((s for s in self.db.list_servers(only_enabled=False) if s.alias == alias), None)
+            if target is None:
+                self._set_banner(f"Server '{alias}' not found in database.", BG_WARNING, FG_WARNING, ACCENT_INFO)
+                return
+            targets = [target]
+        dlg = FileTransferDialog(self.root, targets, connect_timeout=self.runner.connect_timeout)
         self.root.wait_window(dlg)
 
     def _copy_alias(self, alias: str) -> None:
@@ -512,6 +541,7 @@ class SshUpdaterApp:
         self.root.wait_window(dlg)
         if getattr(dlg, "saved", False):
             self.runner.configure(load_ssh_runtime_settings(self.db))
+            self.health_view.refresh_thresholds_label()
         if getattr(dlg, "profile_imported", False):
             self.dashboard_view.reload_servers_table()
 

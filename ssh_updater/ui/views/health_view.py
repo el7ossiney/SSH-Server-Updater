@@ -6,19 +6,21 @@ from pathlib import Path
 import queue
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Callable
 
 from ssh_updater.application.batch_runner import run_health_sweep
 from ssh_updater.domain.health import (
-    DISK_WARN_PCT,
-    MEM_WARN_PCT,
-    SSL_WARN_DAYS,
+    HealthThresholds,
     classify_health_snapshot,
     is_health_alert,
+    load_health_thresholds,
 )
 from ssh_updater.domain.models import ServerHealthSnapshot, ServerTarget
+from ssh_updater.infrastructure.db_store import DatabaseStore
+from ssh_updater.infrastructure.log_exporters import sanitize_csv_cell
 from ssh_updater.infrastructure.ssh_runner import SshAliasRunner
+from ssh_updater.ui.dialogs import SecurityAuditDialog
 from ssh_updater.ui.theme import (
     ACCENT_INFO,
     ACCENT_SUCCESS,
@@ -57,8 +59,10 @@ class HealthView:
         set_running: Callable[[bool], None],
         set_banner: Callable[[str, str, str, str], None],
         server_actions: dict[str, Callable[[str], None]] | None = None,
+        db: DatabaseStore | None = None,
     ) -> None:
         self.root = root
+        self.db = db
         self.runner = runner
         self.ui_queue = ui_queue
         self.cancel_event = cancel_event
@@ -71,7 +75,10 @@ class HealthView:
         self._server_actions = server_actions or {}
 
         self.snapshots: list[ServerHealthSnapshot] = []
+        self._deltas: dict[str, tuple[int | None, int | None]] = {}
+        self.var_thresholds = tk.StringVar(value="")
         self._build(parent)
+        self.refresh_thresholds_label()
 
     def _build(self, parent: tk.Frame) -> None:
         parent.grid_columnconfigure(0, weight=1)
@@ -88,13 +95,19 @@ class HealthView:
         self.btn_services = make_button(bar, "Services", self._on_open_services, padx=12, pady=6)
         self.btn_services.pack(side="left", padx=(0, 8))
 
+        self.btn_docker = make_button(bar, "Docker", self._on_open_docker, padx=12, pady=6)
+        self.btn_docker.pack(side="left", padx=(0, 8))
+
+        self.btn_audit = make_button(bar, "Security Audit", self._on_open_security_audit, padx=12, pady=6)
+        self.btn_audit.pack(side="left", padx=(0, 8))
+
+        self.btn_history = make_button(bar, "History", self._on_open_health_history, padx=12, pady=6)
+        self.btn_history.pack(side="left", padx=(0, 8))
+
         make_button(bar, "Export Inventory CSV", self._on_export_csv, padx=12, pady=6).pack(side="left")
         tk.Label(
             bar,
-            text=(
-                f"Thresholds: Warning (Disk >= {DISK_WARN_PCT}% / RAM >= {MEM_WARN_PCT}% / SSL < {SSL_WARN_DAYS}d) "
-                "| Critical (Disk >= 95% / RAM >= 95% / SSL <= 3d)"
-            ),
+            textvariable=self.var_thresholds,
             bg=BG_SURFACE,
             fg=FG_MUTED,
             font=FONT_SMALL,
@@ -150,6 +163,10 @@ class HealthView:
             items.append(("Open SSH Terminal", lambda a=alias: self._server_actions["open_terminal"](a)))
         if "inspect_services" in self._server_actions:
             items.append(("Inspect Services...", lambda a=alias: self._server_actions["inspect_services"](a)))
+        if "inspect_docker" in self._server_actions:
+            items.append(("Inspect Docker...", lambda a=alias: self._server_actions["inspect_docker"](a)))
+        if "file_transfer" in self._server_actions:
+            items.append(("Transfer File (SCP)...", lambda a=alias: self._server_actions["file_transfer"](a)))
         if items and "copy_alias" in self._server_actions:
             items.append(None)
         if "copy_alias" in self._server_actions:
@@ -168,6 +185,122 @@ class HealthView:
         alias = str(values[0]) if values else sel[0]
         if "inspect_services" in self._server_actions:
             self._server_actions["inspect_services"](alias)
+
+    def _on_open_docker(self) -> None:
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("Select Server", "Select a server row in the Health table first.", parent=self.root)
+            return
+        values = self.tree.item(sel[0], "values")
+        alias = str(values[0]) if values else sel[0]
+        if "inspect_docker" in self._server_actions:
+            self._server_actions["inspect_docker"](alias)
+
+    def _on_open_security_audit(self) -> None:
+        if self._is_running():
+            return
+        targets = self._get_selected_servers() or self._get_enabled_targets()
+        if not targets:
+            messagebox.showinfo("No Servers", "Add/enable servers or select rows to audit.", parent=self.root)
+            return
+        try:
+            workers = max(1, min(int(self.var_parallel.get() or "3"), len(targets)))
+        except ValueError:
+            workers = 1
+        dlg = SecurityAuditDialog(self.root, targets, self.runner, workers=workers)
+        self.root.wait_window(dlg)
+
+    def _on_open_health_history(self) -> None:
+        if self.db is None:
+            return
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("Select Server", "Select a server row in the Health table first.", parent=self.root)
+            return
+        values = self.tree.item(sel[0], "values")
+        alias = str(values[0]) if values else sel[0]
+        rows = self.db.list_health_history(alias, limit=30)
+
+        win = tk.Toplevel(self.root)
+        win.title(f"Health History — {alias}")
+        win.geometry("760x440")
+        win.configure(bg=BG_SURFACE)
+        win.transient(self.root)
+        win.grab_set()
+        win.bind("<Escape>", lambda _e: win.destroy())
+
+        body = tk.Frame(win, bg=BG_SURFACE, padx=16, pady=14)
+        body.pack(fill="both", expand=True)
+        body.grid_columnconfigure(0, weight=1)
+        body.grid_rowconfigure(1, weight=1)
+
+        hdr = tk.Frame(body, bg=BG_SURFACE)
+        hdr.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        tk.Label(
+            hdr,
+            text=f"Recent Health Snapshots for {alias} ({len(rows)})",
+            bg=BG_SURFACE,
+            fg="#f8fafc",
+            font=FONT_SMALL,
+        ).pack(side="left")
+
+        def prune_old() -> None:
+            days = simpledialog.askinteger(
+                "Clean Old Health Logs",
+                "Delete health history records older than how many days?",
+                initialvalue=30,
+                minvalue=0,
+                maxvalue=3650,
+                parent=win,
+            )
+            if days is None or self.db is None:
+                return
+            deleted = self.db.prune_health_logs_older_than(days)
+            self._set_banner(f"Deleted {deleted} old health log(s).", BG_SUCCESS, FG_SUCCESS, ACCENT_SUCCESS)
+            win.destroy()
+
+        make_button(hdr, "Clean Old...", prune_old, variant="secondary", padx=10, pady=4).pack(side="right")
+
+        wrap = tk.Frame(body, bg=BG_TERMINAL, highlightthickness=1, highlightbackground=BORDER)
+        wrap.grid(row=1, column=0, sticky="nsew", pady=(0, 8))
+        wrap.grid_rowconfigure(0, weight=1)
+        wrap.grid_columnconfigure(0, weight=1)
+
+        htree = ttk.Treeview(
+            wrap,
+            columns=("checked", "status", "disk", "mem", "load", "ssl"),
+            show="headings",
+            style="Modern.Treeview",
+        )
+        for cid, text, w in (
+            ("checked", "Checked At", 145),
+            ("status", "Status", 80),
+            ("disk", "Disk /", 120),
+            ("mem", "Memory", 140),
+            ("load", "Load Avg", 120),
+            ("ssl", "SSL Expiry", 120),
+        ):
+            htree.heading(cid, text=text, anchor="w")
+            htree.column(cid, width=w, anchor="w")
+        configure_tree_tags(htree)
+        htree.grid(row=0, column=0, sticky="nsew")
+
+        t = self._current_thresholds()
+        for snap in rows:
+            lbl, sev = classify_health_snapshot(snap, thresholds=t)
+            tag = {"offline": "error", "critical": "error", "warning": "updates", "healthy": "uptodate"}.get(sev, "uptodate")
+            d_str = f"{snap.disk_used_pct}% ({snap.disk_free})" if snap.disk_used_pct >= 0 else "-"
+            m_str = f"{snap.mem_used_pct}% ({snap.mem_summary})" if snap.mem_used_pct >= 0 else "-"
+            htree.insert(
+                "",
+                tk.END,
+                values=(snap.checked_at, lbl, d_str, m_str, snap.load_avg or "-", snap.ssl_summary or "-"),
+                tags=(tag,),
+            )
+
+        make_button(body, "Close", win.destroy, variant="secondary", padx=12, pady=4).grid(
+            row=2, column=0, sticky="e"
+        )
 
     def _on_scan_health(self) -> None:
         if self._is_running():
@@ -207,14 +340,35 @@ class HealthView:
                 workers=workers,
                 cancel_event=self.cancel_event,
                 on_server_done=on_done,
+                db=self.db,
             )
             self.ui_queue.put(("health_all_done", snaps, len(targets)))
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _current_thresholds(self) -> HealthThresholds:
+        return load_health_thresholds(self.db) if self.db is not None else HealthThresholds()
+
+    def refresh_thresholds_label(self) -> None:
+        t = self._current_thresholds()
+        self.var_thresholds.set(
+            f"Thresholds: Warn (Disk>={t.disk_warn_pct}% / RAM>={t.mem_warn_pct}% / SSL<{t.ssl_warn_days}d) "
+            f"| Crit (Disk>={t.disk_crit_pct}% / RAM>={t.mem_crit_pct}% / SSL<={t.ssl_crit_days}d)"
+        )
+
+    @staticmethod
+    def _format_delta(delta: int | None) -> str:
+        if delta is None or delta == 0:
+            return ""
+        sign = "+" if delta > 0 else ""
+        return f" [{sign}{delta}% 7d]"
+
     def handle_item_done(self, snap: ServerHealthSnapshot) -> None:
         self.snapshots.append(snap)
-        health_lbl, severity = classify_health_snapshot(snap)
+        if self.db is not None:
+            self._deltas = self.db.get_health_deltas(days=7)
+        t = self._current_thresholds()
+        health_lbl, severity = classify_health_snapshot(snap, thresholds=t)
         tag_map = {"offline": "error", "critical": "error", "warning": "updates", "healthy": "uptodate"}
         tag = tag_map.get(severity, "uptodate")
         if not snap.success:
@@ -231,8 +385,17 @@ class HealthView:
                 snap.checked_at,
             )
         else:
-            disk_str = f"{snap.disk_used_pct}% ({snap.disk_free})" if snap.disk_used_pct >= 0 else (snap.disk_free or "-")
-            mem_str = f"{snap.mem_used_pct}% ({snap.mem_summary})" if snap.mem_used_pct >= 0 else (snap.mem_summary or "-")
+            disk_delta, mem_delta = self._deltas.get(snap.alias, (None, None))
+            disk_str = (
+                f"{snap.disk_used_pct}% ({snap.disk_free}){self._format_delta(disk_delta)}"
+                if snap.disk_used_pct >= 0
+                else (snap.disk_free or "-")
+            )
+            mem_str = (
+                f"{snap.mem_used_pct}% ({snap.mem_summary}){self._format_delta(mem_delta)}"
+                if snap.mem_used_pct >= 0
+                else (snap.mem_summary or "-")
+            )
             values = (
                 snap.alias,
                 health_lbl,
@@ -249,8 +412,9 @@ class HealthView:
             self.tree.item(snap.alias, values=values, tags=(tag,))
 
     def handle_all_done(self, snaps: list[ServerHealthSnapshot], total: int) -> None:
+        t = self._current_thresholds()
         online = sum(1 for s in snaps if s.success)
-        alerts = sum(1 for s in snaps if is_health_alert(s))
+        alerts = sum(1 for s in snaps if is_health_alert(s, thresholds=t))
         summary = f"Health scan complete: {online}/{total} online | {alerts} warning/offline"
         if alerts > 0:
             self._set_banner(summary, BG_WARNING, FG_WARNING, ACCENT_WARNING)
@@ -293,22 +457,21 @@ class HealthView:
                 ]
             )
             for s in self.snapshots:
-                writer.writerow(
-                    [
-                        s.alias,
-                        int(s.success),
-                        s.os_name,
-                        s.kernel,
-                        s.uptime,
-                        s.disk_used_pct,
-                        s.disk_free,
-                        s.mem_used_pct,
-                        s.mem_summary,
-                        s.load_avg,
-                        "" if s.ssl_min_days is None else s.ssl_min_days,
-                        s.ssl_summary,
-                        s.checked_at,
-                        s.error_message,
-                    ]
-                )
+                row = [
+                    s.alias,
+                    int(s.success),
+                    s.os_name,
+                    s.kernel,
+                    s.uptime,
+                    s.disk_used_pct,
+                    s.disk_free,
+                    s.mem_used_pct,
+                    s.mem_summary,
+                    s.load_avg,
+                    "" if s.ssl_min_days is None else s.ssl_min_days,
+                    s.ssl_summary,
+                    s.checked_at,
+                    s.error_message,
+                ]
+                writer.writerow([sanitize_csv_cell(v) for v in row])
         self._set_banner(f"Exported health inventory to {Path(dest).name}.", BG_SUCCESS, FG_SUCCESS, ACCENT_SUCCESS)

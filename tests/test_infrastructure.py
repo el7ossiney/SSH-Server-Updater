@@ -1,5 +1,6 @@
 """Unit tests for SQLite persistence, DPAPI secrets, notifier, scheduler, profiles, and self-updater."""
 
+import csv
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -28,11 +29,15 @@ from ssh_updater import resolve_data_dir  # noqa: E402
 from ssh_updater.domain.models import RunLogEntry, ServerHealthSnapshot, ServerRunResult, ServerTarget  # noqa: E402
 import ssh_updater.infrastructure.db_store as db_store_module  # noqa: E402
 from ssh_updater.infrastructure.db_store import DatabaseStore  # noqa: E402
+from ssh_updater.infrastructure.log_exporters import export_logs_csv, sanitize_csv_cell  # noqa: E402
 from ssh_updater.infrastructure.notifier import (  # noqa: E402
     NotificationConfig,
+    _HttpsOnlyRedirectHandler,
+    load_notification_config,
     notify_batch_summary,
     notify_health_summary,
     save_notification_config,
+    send_smtp_email,
     send_webhook,
     validate_https_url,
 )
@@ -44,9 +49,15 @@ from ssh_updater.infrastructure.scheduler import (  # noqa: E402
     install_schedule,
     query_schedule,
     remove_schedule,
+    validate_schedule_group,
     validate_schedule_name,
     validate_time_hhmm,
 )
+from ssh_updater.infrastructure.scp_runner import (  # noqa: E402
+    ScpTransferRunner,
+    validate_remote_path,
+)
+import ssh_updater.infrastructure.secret_box as secret_box_module  # noqa: E402
 from ssh_updater.infrastructure.secret_box import protect_secret, unprotect_secret  # noqa: E402
 from ssh_updater.infrastructure.ssh_runner import SshAliasRunner  # noqa: E402
 from ssh_updater.infrastructure.ssl_checker import (  # noqa: E402
@@ -63,6 +74,7 @@ from ssh_updater.infrastructure.terminal_launcher import (  # noqa: E402
 )
 from ssh_updater.infrastructure.update_checker import (  # noqa: E402
     ReleaseInfo,
+    _TrustedAssetRedirectHandler,
     check_latest_release,
     check_latest_release_info,
     download_and_verify_release,
@@ -294,6 +306,53 @@ class TestDatabaseStore(unittest.TestCase):
             fetched_run = store.get_log_by_id(run_id)
             assert fetched_run is not None
             self.assertEqual(fetched_run.distro, "rhel_fedora")
+
+    def test_health_logs_history_deltas_and_pruning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseStore(Path(tmp) / "hlogs.db")
+            now = datetime.now()
+            old_ts = (now - timedelta(days=45)).strftime("%Y-%m-%d %H:%M:%S")
+            d2_ts = (now - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
+            now_ts = now.strftime("%Y-%m-%d %H:%M:%S")
+
+            db.record_health_snapshot(
+                ServerHealthSnapshot(
+                    alias="web1",
+                    success=True,
+                    disk_used_pct=30,
+                    mem_used_pct=40,
+                    checked_at=old_ts,
+                )
+            )
+            db.record_health_snapshot(
+                ServerHealthSnapshot(
+                    alias="web1",
+                    success=True,
+                    disk_used_pct=42,
+                    mem_used_pct=50,
+                    checked_at=d2_ts,
+                )
+            )
+            db.record_health_snapshot(
+                ServerHealthSnapshot(
+                    alias="web1",
+                    success=True,
+                    disk_used_pct=48,
+                    mem_used_pct=47,
+                    checked_at=now_ts,
+                )
+            )
+
+            history = db.list_health_history("web1", limit=10)
+            self.assertEqual(len(history), 3)
+            self.assertEqual(history[0].disk_used_pct, 48)
+
+            deltas = db.get_health_deltas(days=7)
+            self.assertEqual(deltas["web1"], (6, -3))
+
+            deleted = db.prune_health_logs_older_than(30)
+            self.assertEqual(deleted, 1)
+            self.assertEqual(len(db.list_health_history("web1", limit=10)), 2)
 
     def test_db_groups_migration_prune_and_exports(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -681,6 +740,103 @@ class TestInfrastructureServices(unittest.TestCase):
         self.assertIn("Disk 88%", sent_requests[-1][1]["content"])
         self.assertIn("Offline", sent_requests[-1][1]["content"])
 
+        with tempfile.TemporaryDirectory() as tmp:
+            dedup_db = DatabaseStore(Path(tmp) / "dedup.db")
+            cfg = NotificationConfig(
+                webhook_type="discord",
+                webhook_url="https://discord.com/api/webhooks/1/abc",
+                only_on_alert=True,
+            )
+            t0 = datetime(2026, 12, 5, 10, 0, 0)
+            warn_s = [ServerHealthSnapshot(alias="api1", success=True, disk_used_pct=88, mem_used_pct=40)]
+            ok1, _ = notify_health_summary(cfg, warn_s, opener=fake_opener, db=dedup_db, now=t0)
+            self.assertTrue(ok1)
+            after_first = len(sent_requests)
+
+            ok2, msg2 = notify_health_summary(
+                cfg, warn_s, opener=fake_opener, db=dedup_db, now=t0 + timedelta(minutes=15)
+            )
+            self.assertTrue(ok2)
+            self.assertIn("cooldown", msg2)
+            self.assertEqual(len(sent_requests), after_first)
+
+            ok3, _ = notify_health_summary(
+                cfg,
+                [ServerHealthSnapshot(alias="api1", success=True, disk_used_pct=40, mem_used_pct=40)],
+                opener=fake_opener,
+                db=dedup_db,
+                now=t0 + timedelta(minutes=20),
+            )
+            self.assertTrue(ok3)
+            self.assertEqual(len(sent_requests), after_first + 1)
+            self.assertIn("Recovered: api1", sent_requests[-1][1]["content"])
+
+        # Custom JSON webhook
+        ok_custom, _ = send_webhook(
+            NotificationConfig(
+                webhook_type="custom_webhook",
+                webhook_url="https://n8n.example.com/webhook/ssh-updater",
+            ),
+            "Custom Title",
+            "Custom Body",
+            opener=fake_opener,
+        )
+        self.assertTrue(ok_custom)
+        self.assertEqual(sent_requests[-1][1]["title"], "Custom Title")
+        self.assertEqual(sent_requests[-1][1]["message"], "Custom Body")
+
+        # SMTP email delivery + DB encrypted password round-trip
+        smtp_events: list[tuple[str, object]] = []
+
+        class FakeSmtp:
+            def __init__(self, host, port, timeout=10) -> None:
+                smtp_events.append(("connect", (host, port, timeout)))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def starttls(self) -> None:
+                smtp_events.append(("starttls", True))
+
+            def login(self, user, password) -> None:
+                smtp_events.append(("login", (user, password)))
+
+            def send_message(self, msg) -> None:
+                smtp_events.append(("send_message", (msg["Subject"], msg["To"])))
+
+        smtp_cfg = NotificationConfig(
+            webhook_type="smtp",
+            smtp_host="smtp.example.com",
+            smtp_port=587,
+            smtp_user="alerts@example.com",
+            smtp_password="SmtpSecretPassword!",
+            smtp_from="alerts@example.com",
+            smtp_to="ops@example.com, admin@example.com",
+            smtp_use_tls=True,
+        )
+        ok_smtp, msg_smtp = send_smtp_email(smtp_cfg, "Alert Title", "Alert Body", smtp_factory=FakeSmtp)
+        self.assertTrue(ok_smtp)
+        self.assertIn("2 recipient", msg_smtp)
+        self.assertEqual(smtp_events[0], ("connect", ("smtp.example.com", 587, 10)))
+        self.assertEqual(smtp_events[1], ("starttls", True))
+        self.assertEqual(smtp_events[2], ("login", ("alerts@example.com", "SmtpSecretPassword!")))
+        self.assertEqual(smtp_events[3], ("send_message", ("Alert Title", "ops@example.com, admin@example.com")))
+
+        ok_bad_smtp, _ = send_smtp_email(NotificationConfig(webhook_type="smtp", smtp_host=""), "T", "B")
+        self.assertFalse(ok_bad_smtp)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            smtp_db = DatabaseStore(Path(tmp) / "smtp.db")
+            save_notification_config(smtp_db, smtp_cfg)
+            loaded_smtp = load_notification_config(smtp_db)
+            self.assertEqual(loaded_smtp.webhook_type, "smtp")
+            self.assertEqual(loaded_smtp.smtp_host, "smtp.example.com")
+            self.assertEqual(loaded_smtp.smtp_password, "SmtpSecretPassword!")
+            self.assertEqual(loaded_smtp.smtp_to, "ops@example.com, admin@example.com")
+
     def test_scheduler_validators_and_os_commands(self) -> None:
         with self.assertRaises(ValueError):
             validate_schedule_name("bad name!")
@@ -878,6 +1034,57 @@ class TestInfrastructureServices(unittest.TestCase):
             db2 = DatabaseStore(tmp_dir / "ssl2.db")
             import_profile(db2, prof)
             self.assertEqual(db2.list_servers()[0].tls_endpoints, ["example.com", "api.example.com:8443"])
+
+    def test_scp_runner_validation_push_pull_and_batch(self) -> None:
+        self.assertEqual(validate_remote_path("/tmp/deploy.sh"), "/tmp/deploy.sh")
+        for bad in ("", "   ", "-oProxyCommand=id", "/tmp/a;rm -rf /", "/tmp/$(id)", "/tmp/'bad'"):
+            with self.assertRaises(ValueError):
+                validate_remote_path(bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            local_src = tmp_dir / "app.conf"
+            local_src.write_text("worker=4\n", encoding="utf-8")
+
+            captured_cmds: list[list[str]] = []
+
+            def ok_factory(cmd, **_kw):
+                captured_cmds.append(list(cmd))
+                return FakePopenProcess(lines=[], exit_code=0)
+
+            runner = ScpTransferRunner(popen_factory=ok_factory, connect_timeout=20)
+            push_cmd = runner.build_scp_command("web1", local_src, "/etc/app.conf", direction="push")
+            self.assertEqual(push_cmd[0], "scp")
+            self.assertIn("ConnectTimeout=20", push_cmd)
+            self.assertEqual(push_cmd[-2:], [str(local_src), "web1:/etc/app.conf"])
+
+            batch_res = runner.push_file_batch(
+                [ServerTarget(alias="web1"), ServerTarget(alias="web2")],
+                local_src,
+                "/tmp/app.conf",
+                workers=2,
+            )
+            self.assertEqual(len(batch_res), 2)
+            self.assertTrue(all(r.success for r in batch_res))
+
+            pull_dst = tmp_dir / "nested" / "syslog"
+            pull_res = runner.pull_file(
+                ServerTarget(alias="web1"),
+                "/var/log/syslog",
+                pull_dst,
+                threading.Event(),
+            )
+            self.assertTrue(pull_res.success)
+            self.assertEqual(captured_cmds[-1][-2:], ["web1:/var/log/syslog", str(pull_dst)])
+
+            missing_res = runner.push_file(
+                ServerTarget(alias="web1"),
+                tmp_dir / "does-not-exist.txt",
+                "/tmp/x",
+                threading.Event(),
+            )
+            self.assertFalse(missing_res.success)
+            self.assertIn("not found", missing_res.error_message)
 
     def test_profile_export_import_excludes_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1147,6 +1354,174 @@ class TestUpdateChecker(unittest.TestCase):
                     tmp_dir,
                     opener=fake_dl_opener,
                 )
+
+    def test_security_scheduler_rejects_group_injection(self) -> None:
+        self.assertEqual(validate_schedule_group(""), "")
+        self.assertEqual(validate_schedule_group("All Groups"), "")
+        self.assertEqual(validate_schedule_group("VIP Clients"), "VIP Clients")
+        self.assertEqual(validate_schedule_group("الإنتاج-1"), "الإنتاج-1")
+
+        for bad_group in (
+            "Prod\n* * * * * id",
+            "Prod\rid",
+            "%PATH%",
+            "Prod; rm -rf /",
+            "Prod\x00null",
+        ):
+            with self.assertRaises(ValueError):
+                validate_schedule_group(bad_group)
+            with self.assertRaises(ValueError):
+                build_command_parts(ScheduleSpec(group=bad_group))
+
+    def test_security_update_checker_repo_and_redirect_validation(self) -> None:
+        for bad_repo in ("../evil", "a/b/c", "owner/repo?foo=1", "bad repo/name"):
+            with self.assertRaises(ValueError):
+                check_latest_release_info("3.0.1", repo=bad_repo)
+
+        handler = _TrustedAssetRedirectHandler()
+        req = urllib.request.Request("https://github.com/el7ossiney/SSH-Server-Updater/releases/download/v3.0.1/app.exe")
+        allowed_req = handler.redirect_request(
+            req,
+            None,
+            302,
+            "Found",
+            {},
+            "https://objects.githubusercontent.com/github-production-release-asset/app.exe",
+        )
+        self.assertIsNotNone(allowed_req)
+
+        for bad_redirect in (
+            "http://objects.githubusercontent.com/app.exe",
+            "https://evil.example.com/app.exe",
+            "https://github.com/app.exe\r\nX-Injected: 1",
+        ):
+            with self.assertRaises(ValueError):
+                handler.redirect_request(req, None, 302, "Found", {}, bad_redirect)
+
+    def test_security_notifier_crlf_redirect_and_smtp_secret_scrub(self) -> None:
+        for bad_url in (
+            "https://hooks.slack.com/services/T/B/X\r\nX-Evil: 1",
+            "https://hooks.slack.com/services/T/B/X\n",
+            "https://hooks.slack.com/with space",
+        ):
+            with self.assertRaises(ValueError):
+                validate_https_url(bad_url)
+
+        handler = _HttpsOnlyRedirectHandler()
+        req = urllib.request.Request("https://hooks.slack.com/services/T/B/X")
+        with self.assertRaises(ValueError):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://insecure.example.com/hook")
+
+        class FailingSmtp:
+            def __init__(self, _host: str, _port: int, timeout: int = 10) -> None:
+                self.timeout = timeout
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def starttls(self) -> None:
+                pass
+
+            def login(self, _user: str, password: str) -> None:
+                raise RuntimeError(f"535 auth failed for password={password}")
+
+            def send_message(self, _msg) -> None:
+                pass
+
+        ok, msg = send_smtp_email(
+            NotificationConfig(
+                webhook_type="smtp",
+                smtp_host="smtp.example.com",
+                smtp_port=587,
+                smtp_user="alerts@example.com",
+                smtp_password="S3cr3tSmtpPassword!",
+                smtp_from="alerts@example.com",
+                smtp_to="ops@example.com",
+                smtp_use_tls=True,
+            ),
+            "Alert",
+            "Body",
+            smtp_factory=FailingSmtp,
+        )
+        self.assertFalse(ok)
+        self.assertNotIn("S3cr3tSmtpPassword!", msg)
+        self.assertIn("***", msg)
+
+    def test_security_macos_keychain_uses_stdin_not_argv(self) -> None:
+        captured: list[tuple[list[str], str | None]] = []
+
+        def fake_run(cmd, input=None, **_kwargs):
+            captured.append((list(cmd), input))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with patch.object(secret_box_module.subprocess, "run", side_effect=fake_run):
+            blob = secret_box_module._macos_protect("top-secret-pw")
+
+        self.assertTrue(blob.startswith(secret_box_module.KEYCHAIN_PREFIX))
+        self.assertEqual(len(captured), 1)
+        cmd, stdin_text = captured[0]
+        self.assertEqual(cmd, ["security", "-i"])
+        self.assertNotIn("top-secret-pw", " ".join(cmd))
+        assert stdin_text is not None
+        self.assertIn("add-generic-password", stdin_text)
+        self.assertIn("top-secret-pw".encode("utf-8").hex(), stdin_text)
+
+    def test_security_scp_and_ssh_runner_guards(self) -> None:
+        for bad_remote in ("/etc/*.conf", "/tmp/a>out", "/tmp/a\tfile", "/tmp/a\\b", "/tmp/{x,y}"):
+            with self.assertRaises(ValueError):
+                validate_remote_path(bad_remote)
+
+        scp_runner = ScpTransferRunner()
+        cmd = scp_runner.build_scp_command("web1", Path("foo:bar.txt"), "/tmp/foo.txt", direction="push")
+        self.assertEqual(cmd[-2], "./foo:bar.txt")
+
+        with self.assertRaises(ValueError):
+            SshAliasRunner._wrap_remote_command("echo 'breakout'", "", shell_wrap=True)
+
+        ssh_runner = SshAliasRunner()
+        for bad_alias in ("-oProxyCommand=calc", "web1\nid", "web 1"):
+            with self.assertRaises(ValueError):
+                ssh_runner._build_ssh_command(bad_alias, "uptime")
+
+    def test_security_csv_formula_injection_neutralized(self) -> None:
+        self.assertEqual(sanitize_csv_cell("=CMD|'/C calc'!A0"), "'=CMD|'/C calc'!A0")
+        self.assertEqual(sanitize_csv_cell("+1+1"), "'+1+1")
+        self.assertEqual(sanitize_csv_cell("-2+3"), "'-2+3")
+        self.assertEqual(sanitize_csv_cell("@SUM(A1:A2)"), "'@SUM(A1:A2)")
+        self.assertEqual(sanitize_csv_cell("  =1+1"), "'  =1+1")
+        self.assertEqual(sanitize_csv_cell("prod-api"), "prod-api")
+        self.assertEqual(sanitize_csv_cell(-1), -1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "safe.csv"
+            export_logs_csv(
+                [
+                    RunLogEntry(
+                        id=1,
+                        batch_id="b1",
+                        alias="=HYPERLINK(\"https://evil.example\")",
+                        action="update",
+                        started_at="2026-12-05 23:00:00",
+                        finished_at="2026-12-05 23:00:05",
+                        duration_sec=5.0,
+                        status="failed",
+                        success=False,
+                        updates_found=-1,
+                        error_message="@SUM(1,2)",
+                        output_log="+cmd",
+                    )
+                ],
+                csv_path,
+            )
+            with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
+                rows = list(csv.reader(handle))
+        self.assertEqual(rows[1][2], "'=HYPERLINK(\"https://evil.example\")")
+        self.assertEqual(rows[1][9], "-1")
+        self.assertEqual(rows[1][13], "'@SUM(1,2)")
+        self.assertEqual(rows[1][14], "'+cmd")
 
 
 if __name__ == "__main__":

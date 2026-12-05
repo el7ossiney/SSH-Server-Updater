@@ -23,6 +23,7 @@ _ALLOWED_ASSET_HOSTS = frozenset(
     }
 )
 _SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
+_VALID_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 @dataclass(frozen=True)
@@ -54,13 +55,49 @@ def _expected_asset_name(platform: str | None = None) -> str:
     return "SSH-Server-Updater-linux"
 
 
+def _validate_repo(repo: str) -> str:
+    clean = (repo or "").strip()
+    if not _VALID_REPO_RE.match(clean):
+        raise ValueError("Invalid GitHub repository format (expected 'owner/repo').")
+    owner, name = clean.split("/", 1)
+    if owner in (".", "..") or name in (".", "..") or ".." in clean:
+        raise ValueError("Invalid GitHub repository format (expected 'owner/repo').")
+    return clean
+
+
 def _validate_github_asset_url(url: str) -> str:
-    clean = (url or "").strip()
+    raw = url or ""
+    if any(ch in ("\r", "\n", "\0") for ch in raw):
+        raise ValueError(f"Untrusted release download URL: '{raw.strip()}'.")
+    clean = raw.strip()
+    if not clean or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+        raise ValueError(f"Untrusted release download URL: '{clean}'.")
     parsed = urlparse(clean)
     host = (parsed.hostname or "").lower()
     if parsed.scheme.lower() != "https" or host not in _ALLOWED_ASSET_HOSTS:
         raise ValueError(f"Untrusted release download URL: '{clean}'.")
     return clean
+
+
+class _TrustedAssetRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect handler allowing only HTTPS GitHub asset hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        _validate_github_asset_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class _GitHubApiRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect handler allowing only HTTPS api.github.com."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        clean = (newurl or "").strip()
+        if not clean or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+            raise ValueError(f"Untrusted GitHub API redirect URL: '{clean}'.")
+        parsed = urlparse(clean)
+        if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() != "api.github.com":
+            raise ValueError(f"Untrusted GitHub API redirect URL: '{clean}'.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _safe_asset_url(url: str) -> str:
@@ -78,7 +115,8 @@ def check_latest_release_info(
     etag_cache: dict[str, str] | None = None,
 ) -> ReleaseInfo | None:
     """Return ReleaseInfo if a newer GitHub release exists, else None."""
-    api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+    clean_repo = _validate_repo(repo)
+    api_url = f"https://api.github.com/repos/{clean_repo}/releases/latest"
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "SSH-Server-Updater",
@@ -86,9 +124,15 @@ def check_latest_release_info(
     if etag_cache and etag_cache.get("etag"):
         headers["If-None-Match"] = etag_cache["etag"]
 
+    effective_opener = (
+        urllib.request.build_opener(_GitHubApiRedirectHandler()).open
+        if opener is urllib.request.urlopen
+        else opener
+    )
+
     req = urllib.request.Request(api_url, headers=headers)
     try:
-        with opener(req, timeout=5) as resp:
+        with effective_opener(req, timeout=5) as resp:
             if etag_cache is not None:
                 resp_headers = getattr(resp, "headers", None)
                 if resp_headers is not None and hasattr(resp_headers, "get"):
@@ -110,7 +154,11 @@ def check_latest_release_info(
 
     tag_name = str(payload.get("tag_name") or "").strip()
     html_url = str(payload.get("html_url") or "").strip()
-    if not tag_name or not html_url.startswith("https://github.com/"):
+    if (
+        not tag_name
+        or not html_url.startswith("https://github.com/")
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in html_url)
+    ):
         return None
 
     if parse_version(tag_name) <= parse_version(current_version):
@@ -180,16 +228,22 @@ def download_and_verify_release(
 ) -> Path:
     """Download SHA256SUMS.txt and release asset over HTTPS, verify SHA-256 fail-closed."""
     asset_name = Path(release.asset_name or _expected_asset_name()).name
-    if not asset_name:
-        raise ValueError("Missing release asset name.")
+    if asset_name in ("", ".", ".."):
+        raise ValueError("Invalid release asset name.")
     asset_url = _validate_github_asset_url(release.asset_url)
     checksums_url = _validate_github_asset_url(release.checksums_url)
+
+    effective_opener = (
+        urllib.request.build_opener(_TrustedAssetRedirectHandler()).open
+        if opener is urllib.request.urlopen
+        else opener
+    )
 
     sums_req = urllib.request.Request(
         checksums_url,
         headers={"User-Agent": "SSH-Server-Updater"},
     )
-    with opener(sums_req, timeout=15) as sums_resp:
+    with effective_opener(sums_req, timeout=15) as sums_resp:
         sums_text = sums_resp.read(1024 * 1024).decode("utf-8", errors="replace")
 
     checksums = parse_sha256sums(sums_text)
@@ -210,7 +264,7 @@ def download_and_verify_release(
     downloaded = 0
 
     try:
-        with opener(asset_req, timeout=60) as resp:
+        with effective_opener(asset_req, timeout=60) as resp:
             raw_len = ""
             if hasattr(resp, "headers") and resp.headers is not None:
                 raw_len = str(resp.headers.get("Content-Length") or "").strip()

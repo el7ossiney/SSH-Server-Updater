@@ -520,6 +520,8 @@ class BatchController:
                 ).start()
 
     def handle_test_done(self, alias: str, ok: bool, msg: str, _detected: str) -> None:
+        ep = self.dashboard.ssh_endpoint_for(alias)
+        full_msg = f"{msg} [{ep}]" if ep else msg
         row_id = self.dashboard.row_by_alias.get(alias)
         if row_id:
             vals = list(self.dashboard.tree.item(row_id, "values"))
@@ -527,11 +529,11 @@ class BatchController:
             self.dashboard.tree.item(row_id, values=tuple(vals), tags=("uptodate" if ok else "error",))
 
         if ok:
-            self._set_banner(f"[{alias}] {msg}", BG_SUCCESS, FG_SUCCESS, ACCENT_SUCCESS)
-            self.dashboard.append_log(f"[{alias}] {msg}\n", "success")
+            self._set_banner(f"[{alias}] {full_msg}", BG_SUCCESS, FG_SUCCESS, ACCENT_SUCCESS)
+            self.dashboard.append_log(f"[{alias}] {full_msg}\n", "success")
         else:
-            self._set_banner(f"[{alias}] {msg}", BG_ERROR, FG_ERROR, ACCENT_ERROR)
-            self.dashboard.append_log(f"[{alias}] ERROR: {msg}\n", "error")
+            self._set_banner(f"[{alias}] {full_msg}", BG_ERROR, FG_ERROR, ACCENT_ERROR)
+            self.dashboard.append_log(f"[{alias}] ERROR: {full_msg}\n", "error")
 
         self._set_running(False)
 

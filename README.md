@@ -99,37 +99,40 @@ SSH-Server-Updater/
 │   ├── __init__.py              # Version & path helpers
 │   ├── domain/
 │   │   ├── distros.py           # Distro scripts, exclusions, health probe, disk preflight
-│   │   ├── health.py            # Health & SSL threshold classification helpers
+│   │   ├── docker.py            # Docker container inspection, logs & safe restart scripts
+│   │   ├── health.py            # Configurable health thresholds & alert deduplication
 │   │   ├── maintenance.py       # Allowed update window validation & overnight logic
 │   │   ├── models.py            # Dataclasses (ServerTarget, RunLogEntry, Fleet/Health)
 │   │   ├── package_diff.py      # Package diff (old -> new) & rollback command hints
+│   │   ├── security_audit.py    # Read-only security posture audit & risk classification
 │   │   ├── services.py          # Systemd service inspection, logs, and restart scripts
 │   │   └── ssh_config.py        # Configurable SSH timeout, keepalive & retry settings
 │   ├── infrastructure/
 │   │   ├── db_schema.py         # SQLite schema DDL, migrations & default snippets
-│   │   ├── db_store.py          # SQLite persistence & retention cleanup
+│   │   ├── db_store.py          # SQLite persistence, health logs & retention cleanup
 │   │   ├── env_loader.py        # Legacy .env target loader
 │   │   ├── log_exporters.py     # CSV / TXT / HTML log export adapters
-│   │   ├── notifier.py          # Desktop notifications & Discord/Slack/Telegram webhooks
+│   │   ├── notifier.py          # Desktop, Discord/Slack/Telegram, Webhook & SMTP email
 │   │   ├── profile_io.py        # Non-secret JSON profile export/import
 │   │   ├── report_html.py       # Self-contained HTML5 audit report renderer
 │   │   ├── scheduler.py         # Windows Task Scheduler & POSIX crontab helper
+│   │   ├── scp_runner.py        # OpenSSH SCP parallel file push & pull runner
 │   │   ├── secret_box.py        # DPAPI (Windows), Keychain (macOS), libsecret (Linux)
-│   │   ├── ssh_config_parser.py # ~/.ssh/config alias discovery
+│   │   ├── ssh_config_parser.py # ~/.ssh/config alias, port & ProxyJump discovery
 │   │   ├── ssh_parsers.py       # Stream marker parser & transient error classification
-│   │   ├── ssh_runner.py        # OpenSSH execution, hooks, services, health & scrubbing
+│   │   ├── ssh_runner.py        # OpenSSH execution, hooks, services, docker, audit & health
 │   │   ├── ssl_checker.py       # TLS & Let's Encrypt certificate expiry checker
 │   │   ├── terminal_launcher.py # Cross-platform interactive SSH terminal launcher
 │   │   └── update_checker.py    # GitHub Releases version checker, ETag & SHA-256 verifier
 │   ├── application/
-│   │   ├── batch_runner.py      # Shared parallel workers, fleet & health sweep
+│   │   ├── batch_runner.py      # Shared parallel workers, fleet, health & audit sweeps
 │   │   └── cli.py               # Headless CLI argument parser & runner
 │   └── ui/
 │       ├── app.py               # Thin Tkinter desktop shell composing views & controllers
 │       ├── batch_controller.py  # Batch execution, connection test & rolling reboot flow
 │       ├── update_controller.py # Live ETag update bar & verified self-updater
 │       ├── theme.py             # Color palette & ttk styles
-│       ├── dialogs/             # Modal dialogs (Server, Groups, Import, Schedule, Services, Settings)
+│       ├── dialogs/             # Server, Groups, Import, Schedule, Services, Docker, SCP, Audit, Settings
 │       └── views/               # Dashboard, Fleet Console, Health & Inventory, Logs History
 └── tests/
     ├── test_helpers.py          # Shared fake process & CI secret helpers

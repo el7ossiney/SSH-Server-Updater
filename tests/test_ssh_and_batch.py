@@ -749,6 +749,35 @@ class TestSshAliasRunner(unittest.TestCase):
         self.assertFalse(ok_bad)
         self.assertIn("Invalid service name", msg_bad)
 
+    def test_docker_inspect_logs_and_restart(self) -> None:
+        procs = [
+            FakePopenProcess(
+                lines=[b"__DOCKER__:a1b2|web|nginx:latest|running|Up 2 hours (healthy)\n"],
+                exit_code=0,
+            ),
+            FakePopenProcess(lines=[b"GET /health 200\n"], exit_code=0),
+            FakePopenProcess(lines=[b"web\n"], exit_code=0),
+        ]
+        runner = SshAliasRunner(popen_factory=lambda *_a, **_kw: procs.pop(0))
+        target = ServerTarget(alias="web1", sudo_password="pw")
+
+        snap = runner.inspect_docker(target, threading.Event())
+        self.assertTrue(snap.success)
+        self.assertEqual(len(snap.containers), 1)
+        self.assertEqual(snap.containers[0].name, "web")
+
+        ok_logs, logs_text = runner.fetch_docker_logs(target, "web", threading.Event(), lines=50)
+        self.assertTrue(ok_logs)
+        self.assertIn("GET /health 200", logs_text)
+
+        ok_restart, msg_restart = runner.restart_docker_container(target, "web", threading.Event())
+        self.assertTrue(ok_restart)
+        self.assertIn("restarted successfully", msg_restart)
+
+        ok_bad, msg_bad = runner.restart_docker_container(target, "web; id", threading.Event())
+        self.assertFalse(ok_bad)
+        self.assertIn("Invalid container name", msg_bad)
+
 
 class TestBatchRunner(unittest.TestCase):
     def test_canary_and_stop_on_error_batch(self) -> None:

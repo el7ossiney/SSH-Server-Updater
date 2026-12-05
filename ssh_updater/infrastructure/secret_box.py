@@ -101,23 +101,16 @@ if sys.platform == "win32":
 
 def _macos_protect(plaintext: str) -> bytes:
     ref = secrets.token_hex(16)
+    hex_secret = plaintext.encode("utf-8").hex()
+    script = f"add-generic-password -U -a {ref} -s {SERVICE_NAME} -X {hex_secret}\n"
     proc = subprocess.run(
-        [
-            "security",
-            "add-generic-password",
-            "-U",
-            "-a",
-            ref,
-            "-s",
-            SERVICE_NAME,
-            "-w",
-            plaintext,
-        ],
+        ["security", "-i"],
+        input=script,
         capture_output=True,
         text=True,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"macOS Keychain store failed: {proc.stderr.strip()}")
+        raise RuntimeError("macOS Keychain store failed.")
     return KEYCHAIN_PREFIX + ref.encode("ascii")
 
 

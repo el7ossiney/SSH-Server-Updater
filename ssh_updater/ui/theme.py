@@ -158,6 +158,26 @@ def configure_ttk_styles(root: tk.Tk) -> None:
         relief="flat",
         width=10,
     )
+
+    style.configure(
+        "Modern.TNotebook",
+        background=BG_SURFACE,
+        borderwidth=0,
+        tabmargins=(0, 0, 0, 0),
+    )
+    style.configure(
+        "Modern.TNotebook.Tab",
+        background=BG_CANVAS,
+        foreground=FG_MUTED,
+        padding=(14, 7),
+        borderwidth=0,
+        font=FONT_SMALL_BOLD,
+    )
+    style.map(
+        "Modern.TNotebook.Tab",
+        background=[("selected", BG_SURFACE_ALT), ("active", SECONDARY_HOVER)],
+        foreground=[("selected", FG_PRIMARY), ("active", FG_PRIMARY)],
+    )
     style.map(
         "Vertical.TScrollbar",
         background=[("active", SECONDARY_HOVER)],

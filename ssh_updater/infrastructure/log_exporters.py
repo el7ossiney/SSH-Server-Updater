@@ -6,6 +6,17 @@ from pathlib import Path
 from ssh_updater.domain.models import RunLogEntry
 from ssh_updater.infrastructure.report_html import export_logs_html as render_logs_html
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def sanitize_csv_cell(value: object) -> object:
+    """Neutralize spreadsheet formula prefixes (=, +, -, @, tab, CR) in CSV string cells."""
+    if isinstance(value, str):
+        stripped = value.lstrip(" ")
+        if value.startswith(_CSV_FORMULA_PREFIXES) or stripped.startswith(_CSV_FORMULA_PREFIXES):
+            return "'" + value
+    return value
+
 
 def export_logs_csv(entries: list[RunLogEntry], dest_path: Path) -> int:
     """Export run log entries to a UTF-8 CSV file and return the exported row count."""
@@ -33,25 +44,24 @@ def export_logs_csv(entries: list[RunLogEntry], dest_path: Path) -> int:
             ]
         )
         for e in entries:
-            writer.writerow(
-                [
-                    e.id,
-                    e.batch_id,
-                    e.alias,
-                    e.action,
-                    e.started_at,
-                    e.finished_at,
-                    e.duration_sec,
-                    e.status,
-                    int(e.success),
-                    e.updates_found,
-                    int(e.upgraded),
-                    int(e.reboot_required),
-                    ", ".join(e.reboot_packages),
-                    e.error_message,
-                    e.output_log,
-                ]
-            )
+            row = [
+                e.id,
+                e.batch_id,
+                e.alias,
+                e.action,
+                e.started_at,
+                e.finished_at,
+                e.duration_sec,
+                e.status,
+                int(e.success),
+                e.updates_found,
+                int(e.upgraded),
+                int(e.reboot_required),
+                ", ".join(e.reboot_packages),
+                e.error_message,
+                e.output_log,
+            ]
+            writer.writerow([sanitize_csv_cell(v) for v in row])
     return len(entries)
 
 

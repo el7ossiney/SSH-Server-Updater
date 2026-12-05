@@ -1,5 +1,6 @@
 """Unit tests for domain rules, distro scripts, .env loader, and SSH config parser."""
 
+from datetime import datetime, timedelta
 from pathlib import Path
 import sys
 import tempfile
@@ -17,16 +18,32 @@ from ssh_updater.domain.distros import (
     list_distro_labels,
     parse_exclude_packages,
 )
+from ssh_updater.domain.docker import (
+    build_docker_inspect_script,
+    build_docker_logs_script,
+    build_docker_restart_script,
+    parse_docker_output,
+    validate_container_name,
+)
 from ssh_updater.domain.health import (
+    HealthThresholds,
     classify_health_snapshot,
+    filter_deduplicated_health_alerts,
     is_health_alert,
+    load_health_thresholds,
+    save_health_thresholds,
     snapshot_alert_reasons,
+    validate_health_thresholds,
 )
 from ssh_updater.domain.models import ServerHealthSnapshot
 from ssh_updater.domain.package_diff import (
     build_rollback_hint,
     format_package_diffs,
     parse_package_line,
+)
+from ssh_updater.domain.security_audit import (
+    build_security_audit_script,
+    parse_security_audit_output,
 )
 from ssh_updater.domain.services import (
     build_service_logs_script,
@@ -43,7 +60,10 @@ from ssh_updater.domain.ssh_config import (
 )
 from ssh_updater.infrastructure.db_store import DatabaseStore
 from ssh_updater.infrastructure.env_loader import load_targets, normalize_alias_key, parse_env_file
-from ssh_updater.infrastructure.ssh_config_parser import parse_ssh_config_hosts
+from ssh_updater.infrastructure.ssh_config_parser import (
+    format_endpoint_summary,
+    parse_ssh_config_hosts,
+)
 from ssh_updater.infrastructure.ssh_parsers import is_transient_network_error
 
 
@@ -103,6 +123,8 @@ class TestSshConfigParser(unittest.TestCase):
                         "Host prod-api prod-db !prod-excluded *.internal",
                         "  HostName 10.20.30.40",
                         "  User deploy",
+                        "  Port 2222",
+                        "  ProxyJump bastion-eu",
                     ]
                 ),
                 encoding="utf-8",
@@ -134,6 +156,9 @@ class TestSshConfigParser(unittest.TestCase):
             self.assertEqual([h.alias for h in hosts], ["prod-api", "prod-db", "web1"])
             self.assertEqual(hosts[0].hostname, "10.20.30.40")
             self.assertEqual(hosts[0].user, "deploy")
+            self.assertEqual(hosts[0].port, "2222")
+            self.assertEqual(hosts[0].proxy_jump, "bastion-eu")
+            self.assertEqual(format_endpoint_summary(hosts[0]), "deploy@10.20.30.40:2222 via bastion-eu")
             self.assertEqual(hosts[2].hostname, "192.168.1.10")
             self.assertEqual(hosts[2].user, "ubuntu")
 
@@ -348,6 +373,142 @@ class TestDistrosDomain(unittest.TestCase):
             alias="ssl2", success=True, disk_used_pct=20, mem_used_pct=30, ssl_min_days=2, ssl_summary="2d (b.com)"
         )
         self.assertEqual(classify_health_snapshot(ssl_crit), ("Critical", "critical"))
+
+    def test_health_thresholds_validation_and_deduplication(self) -> None:
+        custom = validate_health_thresholds(
+            HealthThresholds(
+                disk_warn_pct=80,
+                disk_crit_pct=92,
+                mem_warn_pct=85,
+                mem_crit_pct=96,
+                ssl_warn_days=21,
+                ssl_crit_days=5,
+                alert_cooldown_min=30,
+            )
+        )
+        for bad in (
+            HealthThresholds(disk_warn_pct=95, disk_crit_pct=90),
+            HealthThresholds(mem_warn_pct=30, mem_crit_pct=95),
+            HealthThresholds(ssl_warn_days=10, ssl_crit_days=14),
+            HealthThresholds(alert_cooldown_min=2000),
+        ):
+            with self.assertRaises(ValueError):
+                validate_health_thresholds(bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseStore(Path(tmp) / "ht.db")
+            save_health_thresholds(db, custom)
+            self.assertEqual(load_health_thresholds(db), custom)
+
+        t0 = datetime(2026, 12, 5, 12, 0, 0)
+        warn_snap = ServerHealthSnapshot(alias="web1", success=True, disk_used_pct=82, mem_used_pct=50)
+        alerts1, rec1, states1 = filter_deduplicated_health_alerts([warn_snap], {}, custom, now=t0)
+        self.assertEqual([s.alias for s in alerts1], ["web1"])
+        self.assertEqual(rec1, [])
+
+        # Within 30 min cooldown -> suppressed
+        alerts2, rec2, states2 = filter_deduplicated_health_alerts(
+            [warn_snap], states1, custom, now=t0 + timedelta(minutes=10)
+        )
+        self.assertEqual(alerts2, [])
+        self.assertEqual(rec2, [])
+
+        # Escalation warning -> critical -> notifies immediately
+        crit_snap = ServerHealthSnapshot(alias="web1", success=True, disk_used_pct=93, mem_used_pct=50)
+        alerts3, _, states3 = filter_deduplicated_health_alerts(
+            [crit_snap], states2, custom, now=t0 + timedelta(minutes=15)
+        )
+        self.assertEqual([s.alias for s in alerts3], ["web1"])
+
+        # Cooldown elapsed -> notifies again
+        alerts4, _, states4 = filter_deduplicated_health_alerts(
+            [crit_snap], states3, custom, now=t0 + timedelta(minutes=50)
+        )
+        self.assertEqual([s.alias for s in alerts4], ["web1"])
+
+        # Back to healthy -> triggers recovered
+        ok_snap = ServerHealthSnapshot(alias="web1", success=True, disk_used_pct=40, mem_used_pct=40)
+        alerts5, rec5, states5 = filter_deduplicated_health_alerts(
+            [ok_snap], states4, custom, now=t0 + timedelta(minutes=60)
+        )
+        self.assertEqual(alerts5, [])
+        self.assertEqual([s.alias for s in rec5], ["web1"])
+        self.assertEqual(states5["web1"], ("healthy", ""))
+
+    def test_docker_validation_scripts_and_parser(self) -> None:
+        self.assertEqual(validate_container_name("api_gateway-1.0"), "api_gateway-1.0")
+        for bad in ("", "web; rm -rf /", "-flag", "../etc", "bad name"):
+            with self.assertRaises(ValueError):
+                validate_container_name(bad)
+
+        inspect_script = build_docker_inspect_script()
+        self.assertNotIn("'", inspect_script)
+        self.assertNotIn("\n", inspect_script)
+        self.assertIn("docker ps -a", inspect_script)
+        self.assertIn("docker logs --tail 50 api", build_docker_logs_script("api", 50))
+        self.assertEqual(build_docker_restart_script("api"), "docker restart api")
+
+        snap = parse_docker_output(
+            "web1",
+            "__DOCKER__:abc123|nginx|nginx:1.27|running|Up 3 days (healthy)\n"
+            "__DOCKER__:def456|worker|app:latest|exited|Exited (1) 2 hours ago\n",
+            exit_code=0,
+        )
+        self.assertTrue(snap.success)
+        self.assertTrue(snap.docker_available)
+        self.assertEqual(len(snap.containers), 2)
+        self.assertEqual(snap.containers[0].name, "nginx")
+        self.assertEqual(snap.containers[1].state, "exited")
+
+        no_docker = parse_docker_output("db1", "__NO_DOCKER__\n", exit_code=0)
+        self.assertTrue(no_docker.success)
+        self.assertFalse(no_docker.docker_available)
+
+    def test_security_audit_script_and_risk_classification(self) -> None:
+        script = build_security_audit_script()
+        self.assertNotIn("'", script)
+        self.assertNotIn("\n", script)
+        for marker in ("__AUDIT_FW__:", "__AUDIT_PORTS__:", "__AUDIT_SSHD_ROOT__:", "__AUDIT_F2B__:"):
+            self.assertIn(marker, script)
+
+        high = parse_security_audit_output(
+            "web1",
+            "\n".join(
+                [
+                    "__AUDIT_FW__:inactive",
+                    "__AUDIT_PORTS__:22,80,443",
+                    "__AUDIT_SSHD_ROOT__:yes",
+                    "__AUDIT_SSHD_PASS__:yes",
+                    "__AUDIT_F2B__:inactive",
+                    "__AUDIT_FAILED_LOGINS__:42",
+                ]
+            ),
+            exit_code=0,
+            checked_at="2026-12-05 23:00:00",
+        )
+        self.assertTrue(high.success)
+        self.assertEqual(high.risk_level, "high")
+        self.assertIn("PermitRootLogin=yes", high.findings)
+        self.assertEqual(high.open_ports, ["22", "80", "443"])
+
+        low = parse_security_audit_output(
+            "web2",
+            "\n".join(
+                [
+                    "__AUDIT_FW__:active",
+                    "__AUDIT_PORTS__:22,443",
+                    "__AUDIT_SSHD_ROOT__:no",
+                    "__AUDIT_SSHD_PASS__:no",
+                    "__AUDIT_F2B__:active",
+                    "__AUDIT_FAILED_LOGINS__:1",
+                ]
+            ),
+            exit_code=0,
+            checked_at="2026-12-05 23:00:00",
+        )
+        self.assertTrue(low.success)
+        self.assertEqual(low.risk_level, "low")
+        self.assertEqual(low.findings, [])
 
     def test_package_diff_parsing_and_rollback_hints(self) -> None:
         apt = parse_package_line("Inst curl [8.0.1-1] (8.5.0-2 Ubuntu:24.04/noble [amd64])", "debian_ubuntu")

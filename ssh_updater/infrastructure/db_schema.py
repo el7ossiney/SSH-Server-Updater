@@ -65,8 +65,34 @@ CREATE TABLE IF NOT EXISTS command_snippets (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS health_alert_state (
+    alias TEXT PRIMARY KEY,
+    last_severity TEXT NOT NULL,
+    last_notified_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS health_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    alias TEXT NOT NULL,
+    checked_at TEXT NOT NULL,
+    success INTEGER NOT NULL,
+    os_name TEXT NOT NULL DEFAULT '',
+    kernel TEXT NOT NULL DEFAULT '',
+    uptime TEXT NOT NULL DEFAULT '',
+    disk_used_pct INTEGER NOT NULL DEFAULT -1,
+    disk_free TEXT NOT NULL DEFAULT '',
+    mem_used_pct INTEGER NOT NULL DEFAULT -1,
+    mem_summary TEXT NOT NULL DEFAULT '',
+    load_avg TEXT NOT NULL DEFAULT '',
+    ssl_min_days INTEGER,
+    ssl_summary TEXT NOT NULL DEFAULT '',
+    error_message TEXT NOT NULL DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_run_logs_alias_id ON run_logs (alias, id DESC);
 CREATE INDEX IF NOT EXISTS idx_run_logs_started_at ON run_logs (started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_health_logs_alias_id ON health_logs (alias, id DESC);
 """
 
 _SERVER_MIGRATIONS = (

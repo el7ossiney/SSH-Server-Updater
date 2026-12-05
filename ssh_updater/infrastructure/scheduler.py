@@ -18,6 +18,7 @@ DEFAULT_HEALTH_TASK_NAME = "SSHServerUpdater-Health"
 _VALID_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _VALID_TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _VALID_CADENCES = ("daily", "weekly", "hourly")
+_FORBIDDEN_GROUP_CHARS = set(';&|`$<>%"\'\\')
 _WEEKDAY_TO_CRON = {
     "SUN": "0",
     "MON": "1",
@@ -75,6 +76,18 @@ def validate_weekday(weekday: str) -> str:
     return clean
 
 
+def validate_schedule_group(group: str) -> str:
+    """Validate optional schedule group filter against control and shell metacharacters."""
+    clean = (group or "").strip()
+    if not clean or clean == "All Groups":
+        return ""
+    if len(clean) > 64:
+        raise ValueError("Schedule group name must be 64 characters or fewer.")
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in _FORBIDDEN_GROUP_CHARS for ch in clean):
+        raise ValueError("Schedule group name contains disallowed control or shell characters.")
+    return clean
+
+
 def build_headless_args(spec: ScheduleSpec) -> list[str]:
     """Build headless CLI flags matching ScheduleSpec."""
     args = ["--headless"]
@@ -91,8 +104,8 @@ def build_headless_args(spec: ScheduleSpec) -> list[str]:
             args.append("--stop-on-error")
     if spec.notify:
         args.append("--notify")
-    clean_group = (spec.group or "").strip()
-    if clean_group and clean_group != "All Groups":
+    clean_group = validate_schedule_group(spec.group)
+    if clean_group:
         args.extend(["--group", clean_group])
     return args
 

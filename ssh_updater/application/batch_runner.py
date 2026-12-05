@@ -13,6 +13,7 @@ from ssh_updater.domain.models import (
     ServerRunResult,
     ServerTarget,
 )
+from ssh_updater.domain.security_audit import ServerSecurityAudit
 from ssh_updater.infrastructure.db_store import DatabaseStore
 from ssh_updater.infrastructure.ssh_runner import SshAliasRunner, scrub_secret
 from ssh_updater.infrastructure.ssl_checker import (
@@ -326,6 +327,7 @@ def run_health_sweep(
     cancel_event: threading.Event | None = None,
     on_server_done: Callable[[ServerHealthSnapshot], None] | None = None,
     ssl_checker_fn: Callable[[str], SslCertResult] = check_tls_endpoint,
+    db: DatabaseStore | None = None,
 ) -> list[ServerHealthSnapshot]:
     """Collect ServerHealthSnapshot in parallel across target servers."""
     if not targets:
@@ -349,6 +351,8 @@ def run_health_sweep(
                     snap.ssl_summary = tls_summary
                 elif not snap.ssl_summary:
                     snap.ssl_summary = tls_summary
+        if db is not None and not cancel_ev.is_set():
+            db.record_health_snapshot(snap)
         with lock:
             snapshots.append(snap)
         if on_server_done is not None:
@@ -360,3 +364,36 @@ def run_health_sweep(
             fut.result()
 
     return snapshots
+
+
+def run_security_audit_sweep(
+    targets: list[ServerTarget],
+    runner: SshAliasRunner,
+    workers: int,
+    cancel_event: threading.Event | None = None,
+    on_server_done: Callable[[ServerSecurityAudit], None] | None = None,
+) -> list[ServerSecurityAudit]:
+    """Collect read-only ServerSecurityAudit snapshots in parallel across target servers."""
+    if not targets:
+        return []
+
+    effective_workers = 1 if len(targets) <= 1 else max(1, min(int(workers), len(targets)))
+    cancel_ev = cancel_event or threading.Event()
+    audits: list[ServerSecurityAudit] = []
+    lock = threading.Lock()
+
+    def audit_one(target: ServerTarget) -> None:
+        if cancel_ev.is_set():
+            return
+        res = runner.collect_security_audit(target=target, cancel_event=cancel_ev)
+        with lock:
+            audits.append(res)
+        if on_server_done is not None:
+            on_server_done(res)
+
+    with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+        futures = [pool.submit(audit_one, target) for target in targets]
+        for fut in as_completed(futures):
+            fut.result()
+
+    return audits

@@ -12,8 +12,14 @@ from ssh_updater.application.batch_runner import (
     run_batch,
     run_health_sweep,
     run_rolling_reboot,
+    run_security_audit_sweep,
 )
-from ssh_updater.domain.health import classify_health_snapshot, is_health_alert, snapshot_alert_reasons
+from ssh_updater.domain.health import (
+    classify_health_snapshot,
+    is_health_alert,
+    load_health_thresholds,
+    snapshot_alert_reasons,
+)
 from ssh_updater.domain.maintenance import is_within_window, load_maintenance_window
 from ssh_updater.domain.models import ServerRunResult
 from ssh_updater.domain.ssh_config import load_ssh_runtime_settings
@@ -39,6 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--headless", action="store_true", help="Run without opening the GUI.")
     parser.add_argument("--check-only", action="store_true", help="Check for updates without installing.")
     parser.add_argument("--health-check", action="store_true", help="Run health & inventory checks without updating.")
+    parser.add_argument("--security-audit", action="store_true", help="Run read-only security posture audit.")
     parser.add_argument("--group", default="", help="Only run enabled servers in this group.")
     parser.add_argument("--alias", default="", help="Only run a single specific server alias.")
     parser.add_argument("--parallel", type=int, default=3, help="Max concurrent SSH workers (1-10).")
@@ -114,7 +121,7 @@ def run_cli(
     if profile_code is not None:
         return profile_code
 
-    if not args.check_only and not args.health_check and not args.ignore_maintenance:
+    if not args.check_only and not args.health_check and not args.security_audit and not args.ignore_maintenance:
         maint = load_maintenance_window(db)
         allowed, reason = is_within_window(maint)
         if not allowed:
@@ -147,7 +154,11 @@ def run_cli(
         targets = db.list_servers(only_enabled=True, group_name=args.group.strip() or None)
 
     if not targets:
-        mode_name = "health_check" if args.health_check else ("check" if args.check_only else "update")
+        mode_name = (
+            "security_audit"
+            if args.security_audit
+            else ("health_check" if args.health_check else ("check" if args.check_only else "update"))
+        )
         if args.json:
             print(
                 json.dumps(
@@ -163,6 +174,9 @@ def run_cli(
         else:
             print("No matching servers found in database.", file=sys.stderr)
         return 2
+
+    if args.security_audit:
+        return _run_security_audit_cli(args, targets, active_runner)
 
     if args.health_check:
         return _run_health_cli(args, db, targets, active_runner)
@@ -260,13 +274,14 @@ def _run_health_cli(
     runner: SshAliasRunner,
 ) -> int:
     """Execute headless parallel health check and optionally emit alerts / JSON."""
+    thresholds = load_health_thresholds(db)
     print_lock = threading.Lock()
 
     def on_snap_done(snap) -> None:
         if args.json:
             return
-        label, _sev = classify_health_snapshot(snap)
-        reasons = snapshot_alert_reasons(snap)
+        label, _sev = classify_health_snapshot(snap, thresholds=thresholds)
+        reasons = snapshot_alert_reasons(snap, thresholds=thresholds)
         detail = ", ".join(reasons) if reasons else f"Disk {snap.disk_used_pct}% | RAM {snap.mem_used_pct}%"
         with print_lock:
             print(f"[{snap.alias}] {label} | {detail}")
@@ -276,16 +291,26 @@ def _run_health_cli(
         runner=runner,
         workers=max(1, min(int(args.parallel), 10)),
         on_server_done=on_snap_done,
+        db=db,
     )
 
     if args.notify:
-        notify_health_summary(load_notification_config(db), snapshots)
+        notify_health_summary(
+            load_notification_config(db),
+            snapshots,
+            thresholds=thresholds,
+            db=db,
+        )
 
-    alerts = sum(1 for s in snapshots if is_health_alert(s))
+    alerts = sum(1 for s in snapshots if is_health_alert(s, thresholds=thresholds))
     if args.json:
         online = sum(1 for s in snapshots if s.success)
-        warning_cnt = sum(1 for s in snapshots if classify_health_snapshot(s)[1] == "warning")
-        critical_cnt = sum(1 for s in snapshots if classify_health_snapshot(s)[1] == "critical")
+        warning_cnt = sum(
+            1 for s in snapshots if classify_health_snapshot(s, thresholds=thresholds)[1] == "warning"
+        )
+        critical_cnt = sum(
+            1 for s in snapshots if classify_health_snapshot(s, thresholds=thresholds)[1] == "critical"
+        )
         payload = {
             "version": APP_VERSION,
             "mode": "health_check",
@@ -301,8 +326,8 @@ def _run_health_cli(
             "results": [
                 {
                     "alias": s.alias,
-                    "status": classify_health_snapshot(s)[0],
-                    "severity": classify_health_snapshot(s)[1],
+                    "status": classify_health_snapshot(s, thresholds=thresholds)[0],
+                    "severity": classify_health_snapshot(s, thresholds=thresholds)[1],
                     "success": s.success,
                     "disk_used_pct": s.disk_used_pct,
                     "disk_free": s.disk_free,
@@ -311,7 +336,7 @@ def _run_health_cli(
                     "load_avg": s.load_avg,
                     "ssl_min_days": getattr(s, "ssl_min_days", None),
                     "ssl_summary": getattr(s, "ssl_summary", ""),
-                    "reasons": snapshot_alert_reasons(s),
+                    "reasons": snapshot_alert_reasons(s, thresholds=thresholds),
                     "error_message": s.error_message,
                     "checked_at": s.checked_at,
                 }
@@ -321,6 +346,66 @@ def _run_health_cli(
         print(json.dumps(payload, indent=2, ensure_ascii=False))
 
     return 1 if alerts > 0 else 0
+
+
+def _run_security_audit_cli(
+    args: argparse.Namespace,
+    targets: list,
+    runner: SshAliasRunner,
+) -> int:
+    """Execute headless parallel read-only security posture audit."""
+    print_lock = threading.Lock()
+
+    def on_done(audit) -> None:
+        if args.json:
+            return
+        detail = ", ".join(audit.findings) if audit.findings else f"FW={audit.firewall} | Ports={','.join(audit.open_ports) or 'none'}"
+        if not audit.success:
+            detail = audit.error_message
+        with print_lock:
+            print(f"[{audit.alias}] {audit.risk_level.upper()} | {detail}")
+
+    audits = run_security_audit_sweep(
+        targets=targets,
+        runner=runner,
+        workers=max(1, min(int(args.parallel), 10)),
+        on_server_done=on_done,
+    )
+
+    high_or_offline = sum(1 for a in audits if not a.success or a.risk_level == "high")
+    if args.json:
+        payload = {
+            "version": APP_VERSION,
+            "mode": "security_audit",
+            "summary": {
+                "targeted": len(targets),
+                "processed": len(audits),
+                "high": sum(1 for a in audits if a.success and a.risk_level == "high"),
+                "medium": sum(1 for a in audits if a.success and a.risk_level == "medium"),
+                "low": sum(1 for a in audits if a.success and a.risk_level == "low"),
+                "offline": sum(1 for a in audits if not a.success),
+            },
+            "results": [
+                {
+                    "alias": a.alias,
+                    "success": a.success,
+                    "risk_level": a.risk_level,
+                    "firewall": a.firewall,
+                    "open_ports": a.open_ports,
+                    "permit_root_login": a.permit_root_login,
+                    "password_auth": a.password_auth,
+                    "fail2ban": a.fail2ban,
+                    "failed_logins": a.failed_logins,
+                    "findings": a.findings,
+                    "error_message": a.error_message,
+                    "checked_at": a.checked_at,
+                }
+                for a in audits
+            ],
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+
+    return 1 if high_or_offline > 0 else 0
 
 
 if __name__ == "__main__":
