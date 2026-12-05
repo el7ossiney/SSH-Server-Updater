@@ -4,7 +4,11 @@
 
 A modern, cross-platform desktop & CLI updater (Tkinter + SQLite + OpenSSH) for managing updates, security patches, health checks, and reboot detection across multiple Linux servers using your existing `~/.ssh/config` aliases.
 
-## Features (v2.1.0)
+## Features (v2.2.0)
+
+- **Verified In-App Self-Updater**: Detects new GitHub Releases, downloads the platform release artifact and `SHA256SUMS.txt` over HTTPS, verifies the SHA-256 checksum fail-closed, and launches the Windows installer directly.
+- **Package Exclude / Hold**: Configure comma-separated packages to exclude/hold per server across `apt`, `dnf`, `yum`, `pacman`, `zypper`, and `apk` with strict name validation.
+- **Logs History Package Viewer & Search**: Inspect exact updated/available package lists per run in **Logs History** with live keyword filtering across aliases, statuses, errors, and packages.
 
 - **Built-in OS Scheduler**: Configure recurring headless checks/updates directly from the **Schedule** screen (Windows Task Scheduler or macOS/Linux `crontab`).
 - **Canary, Stop-on-Error & Rolling Reboot**: Run the first server alone as a canary (`--canary`), halt queued servers on failure (`--stop-on-error`), and reboot nodes sequentially while waiting for SSH reconnect (`--rolling-reboot`).

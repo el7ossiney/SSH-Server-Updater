@@ -1,6 +1,7 @@
 """Linux distribution registry and single-line POSIX update/check/test scripts."""
 
 from dataclasses import dataclass
+import re
 
 
 @dataclass(frozen=True)
@@ -10,6 +11,33 @@ class DistroSpec:
     key: str
     label: str
     short_label: str
+
+
+_VALID_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+:@_-]{0,127}$")
+
+
+def parse_exclude_packages(raw: str | list[str] | None) -> list[str]:
+    """Validate and deduplicate excluded package names (strict allowlist, shell-safe)."""
+    if raw is None:
+        return []
+    tokens = [part.strip() for part in raw.split(",")] if isinstance(raw, str) else [str(part).strip() for part in raw]
+    result: list[str] = []
+    seen: set[str] = set()
+    for token in tokens:
+        if not token:
+            continue
+        if not _VALID_PKG_RE.match(token):
+            raise ValueError(
+                f"Invalid package name '{token}'. Use letters, digits, or . + : @ _ - only."
+            )
+        if token not in seen:
+            seen.add(token)
+            result.append(token)
+    return result
+
+
+def _regex_alt(packages: list[str]) -> str:
+    return "|".join(re.escape(pkg) for pkg in packages)
 
 
 _DISK_PREFLIGHT = (
@@ -52,16 +80,24 @@ def _upgrade_or_check_block(
     )
 
 
-def _build_debian_body(check_only: bool, autoremove: bool, security_only: bool) -> str:
-    if security_only:
-        filter_expr = 'UPGRADABLE=$(LC_ALL=C apt-get -s upgrade </dev/null | grep "^Inst " | grep -i "security" || true); '
+def _build_debian_body(
+    check_only: bool,
+    autoremove: bool,
+    security_only: bool,
+    excludes: list[str],
+) -> str:
+    excl_pipe = f' | grep -Ev "^Inst ({_regex_alt(excludes)}) "' if excludes else ""
+    sec_pipe = ' | grep -i "security"' if security_only else ""
+    filter_expr = (
+        f'UPGRADABLE=$(LC_ALL=C apt-get -s upgrade </dev/null | grep "^Inst "{excl_pipe}{sec_pipe} || true); '
+    )
+    if security_only or excludes:
         upgrade_cmd = (
             'PKGS=$(printf "%s\\n" "$UPGRADABLE" | while read -r _ pkg _; do printf "%s " "$pkg"; done); '
             "DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y --only-upgrade "
             '-o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" $PKGS </dev/null'
         )
     else:
-        filter_expr = 'UPGRADABLE=$(LC_ALL=C apt-get -s upgrade </dev/null | grep "^Inst " || true); '
         upgrade_cmd = (
             "DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get upgrade -y "
             '-o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" </dev/null'
@@ -104,10 +140,12 @@ def _build_dnf_yum_body(
     check_only: bool,
     autoremove: bool,
     security_only: bool,
+    excludes: list[str],
 ) -> str:
     sec_flag = "--security " if security_only else ""
+    excl_flag = f"--exclude={','.join(excludes)} " if excludes else ""
     action_block = _upgrade_or_check_block(
-        f"{tool} {upgrade_subcmd} {sec_flag}-y </dev/null",
+        f"{tool} {upgrade_subcmd} {sec_flag}{excl_flag}-y </dev/null",
         check_only,
         autoremove,
         f"{tool} autoremove -y </dev/null",
@@ -116,7 +154,7 @@ def _build_dnf_yum_body(
         f'echo "__DISTRO__:{distro_key}"; '
         'echo "__STAGE__:UPDATE"; '
         "RC=0; "
-        f"CHECK_OUT=$(LC_ALL=C {tool} -q {sec_flag}check-update </dev/null 2>&1) || RC=$?; "
+        f"CHECK_OUT=$(LC_ALL=C {tool} -q {sec_flag}{excl_flag}check-update </dev/null 2>&1) || RC=$?; "
         'if [ "$RC" -ne 0 ] && [ "$RC" -ne 100 ]; then '
         r'printf "%s\n" "$CHECK_OUT"; '
         'exit "$RC"; '
@@ -144,13 +182,20 @@ def _build_dnf_yum_body(
     )
 
 
-def _build_arch_body(check_only: bool, autoremove: bool, _security_only: bool) -> str:
+def _build_arch_body(
+    check_only: bool,
+    autoremove: bool,
+    _security_only: bool,
+    excludes: list[str],
+) -> str:
     autoremove_cmd = (
         'ORPHANS=$(pacman -Qdtq </dev/null || true); '
         'if [ -n "$ORPHANS" ]; then pacman -Rns --noconfirm $ORPHANS </dev/null; fi'
     )
+    excl_pipe = f' | grep -Ev "^({_regex_alt(excludes)}) "' if excludes else ""
+    ignore_flag = f"--ignore {','.join(excludes)} " if excludes else ""
     action_block = _upgrade_or_check_block(
-        "pacman -Su --noconfirm </dev/null",
+        f"pacman -Su {ignore_flag}--noconfirm </dev/null",
         check_only,
         autoremove,
         autoremove_cmd,
@@ -159,7 +204,7 @@ def _build_arch_body(check_only: bool, autoremove: bool, _security_only: bool) -
         'echo "__DISTRO__:arch"; '
         'echo "__STAGE__:UPDATE"; '
         "pacman -Sy --noconfirm </dev/null; "
-        "UPGRADABLE=$(LC_ALL=C pacman -Qu </dev/null || true); "
+        f"UPGRADABLE=$(LC_ALL=C pacman -Qu </dev/null{excl_pipe} || true); "
         'if [ -n "$UPGRADABLE" ]; then '
         r'COUNT=$(printf "%s\n" "$UPGRADABLE" | wc -l | tr -d " "); '
         'echo "__UPDATES_COUNT__:$COUNT"; '
@@ -179,13 +224,29 @@ def _build_arch_body(check_only: bool, autoremove: bool, _security_only: bool) -
     )
 
 
-def _build_opensuse_body(check_only: bool, autoremove: bool, security_only: bool) -> str:
+def _build_opensuse_body(
+    check_only: bool,
+    autoremove: bool,
+    security_only: bool,
+    excludes: list[str],
+) -> str:
+    excl_pipe = (
+        f' | grep -Ev "\\|[[:space:]]*({_regex_alt(excludes)})[[:space:]]*\\|"'
+        if excludes
+        else ""
+    )
     if security_only:
-        list_cmd = 'UPGRADABLE=$(LC_ALL=C zypper --non-interactive list-patches --category security </dev/null | grep -i "security" | grep -i "needed" || true); '
+        list_cmd = f'UPGRADABLE=$(LC_ALL=C zypper --non-interactive list-patches --category security </dev/null | grep -i "security" | grep -i "needed"{excl_pipe} || true); '
         upgrade_cmd = "zypper --non-interactive patch --category security -y </dev/null"
     else:
-        list_cmd = r'UPGRADABLE=$(LC_ALL=C zypper --non-interactive list-updates </dev/null | grep -E "^v[[:space:]]*\|" || true); '
-        upgrade_cmd = "zypper --non-interactive update -y </dev/null"
+        list_cmd = f'UPGRADABLE=$(LC_ALL=C zypper --non-interactive list-updates </dev/null | grep -E "^v[[:space:]]*\\|"{excl_pipe} || true); '
+        if excludes:
+            upgrade_cmd = (
+                'PKGS=$(printf "%s\\n" "$UPGRADABLE" | while IFS="|" read -r _ _ p _; do printf "%s " $p; done); '
+                "zypper --non-interactive update -y $PKGS </dev/null"
+            )
+        else:
+            upgrade_cmd = "zypper --non-interactive update -y </dev/null"
 
     action_block = _upgrade_or_check_block(
         upgrade_cmd,
@@ -214,9 +275,23 @@ def _build_opensuse_body(check_only: bool, autoremove: bool, security_only: bool
     )
 
 
-def _build_alpine_body(check_only: bool, autoremove: bool, _security_only: bool) -> str:
+def _build_alpine_body(
+    check_only: bool,
+    autoremove: bool,
+    _security_only: bool,
+    excludes: list[str],
+) -> str:
+    excl_pipe = f' | grep -Ev "^({_regex_alt(excludes)})-[0-9]"' if excludes else ""
+    if excludes:
+        upgrade_cmd = (
+            'PKGS=$(printf "%s\\n" "$UPGRADABLE" | while read -r nv _; do t=${nv%-*}; printf "%s " "${t%-*}"; done); '
+            "apk add --upgrade $PKGS </dev/null"
+        )
+    else:
+        upgrade_cmd = "apk upgrade </dev/null"
+
     action_block = _upgrade_or_check_block(
-        "apk upgrade </dev/null",
+        upgrade_cmd,
         check_only,
         autoremove,
         "apk cache clean </dev/null",
@@ -225,7 +300,7 @@ def _build_alpine_body(check_only: bool, autoremove: bool, _security_only: bool)
         'echo "__DISTRO__:alpine"; '
         'echo "__STAGE__:UPDATE"; '
         "apk update </dev/null; "
-        'UPGRADABLE=$(LC_ALL=C apk version -l "<" </dev/null | grep " < " || true); '
+        f'UPGRADABLE=$(LC_ALL=C apk version -l "<" </dev/null | grep " < "{excl_pipe} || true); '
         'if [ -n "$UPGRADABLE" ]; then '
         r'COUNT=$(printf "%s\n" "$UPGRADABLE" | wc -l | tr -d " "); '
         'echo "__UPDATES_COUNT__:$COUNT"; '
@@ -244,15 +319,20 @@ def _build_alpine_body(check_only: bool, autoremove: bool, _security_only: bool)
     )
 
 
-def _build_auto_script(check_only: bool, autoremove: bool, security_only: bool) -> str:
+def _build_auto_script(
+    check_only: bool,
+    autoremove: bool,
+    security_only: bool,
+    excludes: list[str],
+) -> str:
     return (
         "set -e; "
-        f"if command -v apt-get >/dev/null 2>&1; then {_build_debian_body(check_only, autoremove, security_only)}; "
-        f"elif command -v dnf >/dev/null 2>&1; then {_build_dnf_yum_body('rhel_fedora', 'dnf', 'upgrade', check_only, autoremove, security_only)}; "
-        f"elif command -v yum >/dev/null 2>&1; then {_build_dnf_yum_body('centos_yum', 'yum', 'update', check_only, autoremove, security_only)}; "
-        f"elif command -v pacman >/dev/null 2>&1; then {_build_arch_body(check_only, autoremove, security_only)}; "
-        f"elif command -v zypper >/dev/null 2>&1; then {_build_opensuse_body(check_only, autoremove, security_only)}; "
-        f"elif command -v apk >/dev/null 2>&1; then {_build_alpine_body(check_only, autoremove, security_only)}; "
+        f"if command -v apt-get >/dev/null 2>&1; then {_build_debian_body(check_only, autoremove, security_only, excludes)}; "
+        f"elif command -v dnf >/dev/null 2>&1; then {_build_dnf_yum_body('rhel_fedora', 'dnf', 'upgrade', check_only, autoremove, security_only, excludes)}; "
+        f"elif command -v yum >/dev/null 2>&1; then {_build_dnf_yum_body('centos_yum', 'yum', 'update', check_only, autoremove, security_only, excludes)}; "
+        f"elif command -v pacman >/dev/null 2>&1; then {_build_arch_body(check_only, autoremove, security_only, excludes)}; "
+        f"elif command -v zypper >/dev/null 2>&1; then {_build_opensuse_body(check_only, autoremove, security_only, excludes)}; "
+        f"elif command -v apk >/dev/null 2>&1; then {_build_alpine_body(check_only, autoremove, security_only, excludes)}; "
         'else echo "No supported package manager found (apt-get, dnf, yum, pacman, zypper, apk)." >&2; exit 1; '
         "fi"
     )
@@ -273,16 +353,24 @@ _DISTRO_BY_LABEL = {spec.label: spec for spec in DISTROS}
 
 _SCRIPT_BUILDERS = {
     "auto": _build_auto_script,
-    "debian_ubuntu": lambda check_only, autoremove, sec: f"set -e; {_build_debian_body(check_only, autoremove, sec)}",
-    "rhel_fedora": lambda check_only, autoremove, sec: (
-        f"set -e; {_build_dnf_yum_body('rhel_fedora', 'dnf', 'upgrade', check_only, autoremove, sec)}"
+    "debian_ubuntu": lambda check_only, autoremove, sec, excl: (
+        f"set -e; {_build_debian_body(check_only, autoremove, sec, excl)}"
     ),
-    "centos_yum": lambda check_only, autoremove, sec: (
-        f"set -e; {_build_dnf_yum_body('centos_yum', 'yum', 'update', check_only, autoremove, sec)}"
+    "rhel_fedora": lambda check_only, autoremove, sec, excl: (
+        f"set -e; {_build_dnf_yum_body('rhel_fedora', 'dnf', 'upgrade', check_only, autoremove, sec, excl)}"
     ),
-    "arch": lambda check_only, autoremove, sec: f"set -e; {_build_arch_body(check_only, autoremove, sec)}",
-    "opensuse": lambda check_only, autoremove, sec: f"set -e; {_build_opensuse_body(check_only, autoremove, sec)}",
-    "alpine": lambda check_only, autoremove, sec: f"set -e; {_build_alpine_body(check_only, autoremove, sec)}",
+    "centos_yum": lambda check_only, autoremove, sec, excl: (
+        f"set -e; {_build_dnf_yum_body('centos_yum', 'yum', 'update', check_only, autoremove, sec, excl)}"
+    ),
+    "arch": lambda check_only, autoremove, sec, excl: (
+        f"set -e; {_build_arch_body(check_only, autoremove, sec, excl)}"
+    ),
+    "opensuse": lambda check_only, autoremove, sec, excl: (
+        f"set -e; {_build_opensuse_body(check_only, autoremove, sec, excl)}"
+    ),
+    "alpine": lambda check_only, autoremove, sec, excl: (
+        f"set -e; {_build_alpine_body(check_only, autoremove, sec, excl)}"
+    ),
 }
 
 
@@ -306,10 +394,12 @@ def build_update_script(
     check_only: bool = False,
     autoremove: bool = False,
     security_only: bool = False,
+    exclude_packages: list[str] | None = None,
 ) -> str:
     """Return the single-line POSIX sh update or check-only script for the distro key."""
     spec = get_distro(distro_key)
-    return _SCRIPT_BUILDERS[spec.key](check_only, autoremove, security_only)
+    excludes = parse_exclude_packages(exclude_packages)
+    return _SCRIPT_BUILDERS[spec.key](check_only, autoremove, security_only, excludes)
 
 
 def build_test_connection_script() -> str:

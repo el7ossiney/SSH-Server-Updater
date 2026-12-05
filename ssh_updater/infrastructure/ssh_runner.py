@@ -236,6 +236,7 @@ class SshAliasRunner:
             check_only=check_only,
             autoremove=bool(autoremove or target.autoremove),
             security_only=bool(security_only or target.security_only),
+            exclude_packages=target.exclude_packages,
         )
         remote_cmd = self._wrap_remote_command(remote_script, target.sudo_password, shell_wrap=True)
         cmd = self._build_ssh_command(alias, remote_cmd)

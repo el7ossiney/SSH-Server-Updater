@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta
+import hashlib
 import io
 import json
 import os
@@ -27,6 +28,7 @@ from ssh_updater.domain.distros import (
     get_distro,
     get_distro_by_label,
     list_distro_labels,
+    parse_exclude_packages,
 )
 from ssh_updater.domain.models import RunLogEntry, ServerRunResult, ServerTarget
 import ssh_updater.infrastructure.db_store as db_store_module
@@ -52,7 +54,15 @@ from ssh_updater.infrastructure.scheduler import (
 from ssh_updater.infrastructure.secret_box import protect_secret, unprotect_secret
 from ssh_updater.infrastructure.ssh_config_parser import parse_ssh_config_hosts
 from ssh_updater.infrastructure.ssh_runner import SshAliasRunner
-from ssh_updater.infrastructure.update_checker import check_latest_release, parse_version
+from ssh_updater.infrastructure.update_checker import (
+    ReleaseInfo,
+    check_latest_release,
+    check_latest_release_info,
+    download_and_verify_release,
+    launch_windows_installer,
+    parse_sha256sums,
+    parse_version,
+)
 
 _ORIG_PROTECT = db_store_module.protect_secret
 _ORIG_UNPROTECT = db_store_module.unprotect_secret
@@ -1751,6 +1761,216 @@ class TestV21Features(unittest.TestCase):
                 code_exp = run_cli(["--headless", "--db", str(db_path), "--export-profile", str(out_json), "--json"])
             self.assertEqual(code_exp, 0)
             self.assertEqual(json.loads(buf_exp.getvalue())["exported_servers"], 1)
+
+
+class _FakeStreamResponse(io.BytesIO):
+    def __init__(self, body: bytes, status: int = 200) -> None:
+        super().__init__(body)
+        self.status = status
+        self.headers = {"Content-Length": str(len(body))}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.close()
+        return False
+
+
+class TestV22Features(unittest.TestCase):
+    def test_parse_exclude_packages_and_distro_scripts(self) -> None:
+        self.assertEqual(parse_exclude_packages(None), [])
+        self.assertEqual(
+            parse_exclude_packages("postgresql, docker-ce, postgresql, linux-image-6.8"),
+            ["postgresql", "docker-ce", "linux-image-6.8"],
+        )
+        for bad in ("pkg;rm -rf /", "pkg'quote", "bad space", "*", "../etc"):
+            with self.assertRaises(ValueError):
+                parse_exclude_packages(bad)
+
+        excludes = ["postgresql", "docker.io"]
+        for spec in DISTROS:
+            for check_only in (False, True):
+                script = build_update_script(
+                    spec.key,
+                    check_only=check_only,
+                    exclude_packages=excludes,
+                )
+                self.assertNotIn("'", script)
+                self.assertNotIn("\n", script)
+
+        deb = build_update_script("debian_ubuntu", exclude_packages=excludes)
+        self.assertIn("apt-get install -y --only-upgrade", deb)
+        self.assertIn(r"docker\.io", deb)
+
+        rhel = build_update_script("rhel_fedora", exclude_packages=excludes)
+        self.assertIn("--exclude=postgresql,docker.io", rhel)
+
+        arch = build_update_script("arch", exclude_packages=excludes)
+        self.assertIn("--ignore postgresql,docker.io", arch)
+
+    def test_db_profile_and_runner_exclude_packages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_path = tmp_dir / "v22.db"
+            # Legacy v2.1 DB without exclude_packages column
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                """
+                CREATE TABLE servers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    alias TEXT NOT NULL UNIQUE,
+                    sudo_password_enc BLOB NOT NULL DEFAULT X'',
+                    distro TEXT NOT NULL DEFAULT 'auto',
+                    group_name TEXT NOT NULL DEFAULT 'General',
+                    autoremove INTEGER NOT NULL DEFAULT 0,
+                    security_only INTEGER NOT NULL DEFAULT 0,
+                    health_check_cmd TEXT NOT NULL DEFAULT '',
+                    pre_update_cmd TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    last_run_at TEXT NOT NULL DEFAULT '',
+                    last_status TEXT NOT NULL DEFAULT '',
+                    last_updates INTEGER NOT NULL DEFAULT 0,
+                    last_reboot_required INTEGER NOT NULL DEFAULT 0,
+                    last_reboot_packages TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            store = DatabaseStore(db_path)
+            pconn = sqlite3.connect(str(db_path))
+            cols = {row[1] for row in pconn.execute("PRAGMA table_info(servers)")}
+            pconn.close()
+            self.assertIn("exclude_packages", cols)
+
+            sid = store.add_server(
+                "db-prod",
+                "pw",
+                distro="debian_ubuntu",
+                exclude_packages=["postgresql-16", "redis-server"],
+            )
+            srv = store.list_servers()[0]
+            self.assertEqual(srv.exclude_packages, ["postgresql-16", "redis-server"])
+
+            # Profile roundtrip preserves exclude_packages without secrets
+            profile = tmp_dir / "p.json"
+            export_profile(store, profile)
+            dst = DatabaseStore(tmp_dir / "dst.db")
+            import_profile(dst, profile)
+            self.assertEqual(dst.list_servers()[0].exclude_packages, ["postgresql-16", "redis-server"])
+
+            # Update server clears exclude_packages cleanly
+            store.update_server(sid, "db-prod", None, True, distro="debian_ubuntu", exclude_packages=[])
+            self.assertEqual(store.list_servers()[0].exclude_packages, [])
+
+        captured_cmds: list[list[str]] = []
+
+        def fake_popen(cmd, **_kw):
+            captured_cmds.append(list(cmd))
+            return FakePopenProcess(lines=[b"__UPDATES_COUNT__:0\n", b"__NO_UPDATES__\n", b"__NO_REBOOT__\n"], exit_code=0)
+
+        runner = SshAliasRunner(popen_factory=fake_popen)
+        runner.run_server(
+            ServerTarget(alias="db-prod", distro="rhel_fedora", exclude_packages=["postgresql"]),
+            on_output=lambda _s: None,
+            on_stage=lambda _s: None,
+            cancel_event=threading.Event(),
+        )
+        self.assertIn("--exclude=postgresql", captured_cmds[0][-1])
+
+    def test_self_updater_release_info_sha256_verification_and_fail_closed(self) -> None:
+        binary_bytes = b"MZ-FAKE-SETUP-BINARY-CONTENT-V220" * 10
+        expected_sha = hashlib.sha256(binary_bytes).hexdigest()
+        sums_bytes = (
+            f"{expected_sha}  SSH-Server-Updater-Setup.exe\n"
+            f"{'0' * 64} *SSH-Server-Updater-linux\n"
+        ).encode("utf-8")
+
+        parsed_sums = parse_sha256sums(sums_bytes.decode("utf-8"))
+        self.assertEqual(parsed_sums["SSH-Server-Updater-Setup.exe"], expected_sha)
+        self.assertEqual(parsed_sums["SSH-Server-Updater-linux"], "0" * 64)
+
+        api_json = json.dumps(
+            {
+                "tag_name": "v2.3.0",
+                "html_url": "https://github.com/el7ossiney/SSH-Server-Updater/releases/tag/v2.3.0",
+                "assets": [
+                    {
+                        "name": "SSH-Server-Updater-Setup.exe",
+                        "browser_download_url": "https://github.com/el7ossiney/SSH-Server-Updater/releases/download/v2.3.0/SSH-Server-Updater-Setup.exe",
+                    },
+                    {
+                        "name": "SHA256SUMS.txt",
+                        "browser_download_url": "https://objects.githubusercontent.com/github-production-release-asset/SHA256SUMS.txt",
+                    },
+                ],
+            }
+        ).encode("utf-8")
+
+        info = check_latest_release_info(
+            "2.2.0",
+            platform="win32",
+            opener=lambda _req, timeout=5: _FakeStreamResponse(api_json),
+        )
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertEqual(info.tag, "v2.3.0")
+        self.assertEqual(info.asset_name, "SSH-Server-Updater-Setup.exe")
+        self.assertTrue(info.checksums_url.startswith("https://objects.githubusercontent.com/"))
+
+        def fake_dl_opener(req, timeout=60):
+            if req.full_url.endswith("SHA256SUMS.txt"):
+                return _FakeStreamResponse(sums_bytes)
+            return _FakeStreamResponse(binary_bytes)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            progress_events: list[tuple[int, int]] = []
+            verified = download_and_verify_release(
+                info,
+                tmp_dir,
+                opener=fake_dl_opener,
+                on_progress=lambda d, t: progress_events.append((d, t)),
+            )
+            self.assertTrue(verified.exists())
+            self.assertEqual(verified.read_bytes(), binary_bytes)
+            self.assertGreater(len(progress_events), 0)
+            self.assertFalse((tmp_dir / "SSH-Server-Updater-Setup.exe.part").exists())
+
+            launched: list[list[str]] = []
+            launch_windows_installer(verified, popen_factory=lambda cmd: launched.append(list(cmd)))
+            self.assertEqual(launched, [[str(verified)]])
+
+            # Tampered binary -> SHA-256 mismatch -> raises ValueError and deletes .part
+            bad_dir = tmp_dir / "bad"
+            with self.assertRaises(ValueError):
+                download_and_verify_release(
+                    info,
+                    bad_dir,
+                    opener=lambda req, timeout=60: _FakeStreamResponse(
+                        sums_bytes if req.full_url.endswith("SHA256SUMS.txt") else b"TAMPERED!"
+                    ),
+                )
+            self.assertFalse((bad_dir / "SSH-Server-Updater-Setup.exe").exists())
+            self.assertFalse((bad_dir / "SSH-Server-Updater-Setup.exe.part").exists())
+
+            # Untrusted domain rejected fail-closed
+            with self.assertRaises(ValueError):
+                download_and_verify_release(
+                    ReleaseInfo(
+                        tag="v2.3.0",
+                        html_url="https://github.com/a/b",
+                        asset_name="SSH-Server-Updater-Setup.exe",
+                        asset_url="https://evil.example.com/setup.exe",
+                        checksums_url=info.checksums_url,
+                    ),
+                    tmp_dir,
+                    opener=fake_dl_opener,
+                )
 
 
 if __name__ == "__main__":

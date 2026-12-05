@@ -6,6 +6,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 
+from ssh_updater.domain.distros import parse_exclude_packages
 from ssh_updater.infrastructure.db_store import DatabaseStore
 
 
@@ -25,6 +26,7 @@ def export_profile(db: DatabaseStore, output_path: Path) -> int:
                 "security_only": bool(srv.security_only),
                 "health_check_cmd": srv.health_check_cmd,
                 "pre_update_cmd": srv.pre_update_cmd,
+                "exclude_packages": list(srv.exclude_packages),
                 "enabled": bool(srv.enabled),
                 "notes": srv.notes,
             }
@@ -80,6 +82,8 @@ def import_profile(
         security_only = bool(item.get("security_only", False))
         health_check_cmd = str(item.get("health_check_cmd") or "").strip()
         pre_update_cmd = str(item.get("pre_update_cmd") or "").strip()
+        raw_excludes = item.get("exclude_packages") or []
+        exclude_packages = parse_exclude_packages(raw_excludes if isinstance(raw_excludes, (str, list)) else [])
         enabled = bool(item.get("enabled", True))
         notes = str(item.get("notes") or "").strip()
 
@@ -96,6 +100,7 @@ def import_profile(
                 security_only=security_only,
                 health_check_cmd=health_check_cmd,
                 pre_update_cmd=pre_update_cmd,
+                exclude_packages=exclude_packages,
             )
             added += 1
         elif overwrite_existing and existing.id is not None:
@@ -111,6 +116,7 @@ def import_profile(
                 security_only=security_only,
                 health_check_cmd=health_check_cmd,
                 pre_update_cmd=pre_update_cmd,
+                exclude_packages=exclude_packages,
             )
             updated += 1
 

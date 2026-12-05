@@ -19,7 +19,12 @@ from ssh_updater.infrastructure.db_store import DatabaseStore
 from ssh_updater.infrastructure.notifier import load_notification_config, notify_batch_summary
 from ssh_updater.infrastructure.ssh_config_parser import parse_ssh_config_hosts
 from ssh_updater.infrastructure.ssh_runner import SshAliasRunner, scrub_secret
-from ssh_updater.infrastructure.update_checker import check_latest_release
+from ssh_updater.infrastructure.update_checker import (
+    ReleaseInfo,
+    check_latest_release_info,
+    download_and_verify_release,
+    launch_windows_installer,
+)
 from ssh_updater.ui.dialogs import (
     ImportSshConfigDialog,
     ManageGroupsDialog,
@@ -64,6 +69,7 @@ from ssh_updater.ui.theme import (
     enable_dpi_awareness,
     make_button,
     make_card,
+    make_entry,
 )
 
 
@@ -107,9 +113,12 @@ class SshUpdaterApp:
 
         self.var_group_filter = tk.StringVar(value="All Groups")
         self.var_history_filter = tk.StringVar(value="All")
+        self.var_history_search = tk.StringVar(value="")
         self.var_parallel = tk.StringVar(value="3")
         self.var_canary = tk.BooleanVar(value=False)
         self.var_stop_on_error = tk.BooleanVar(value=False)
+        self.available_release: ReleaseInfo | None = None
+        self.is_downloading_update = False
 
         self.kpi_vars = {
             "total": tk.StringVar(value="0"),
@@ -629,8 +638,15 @@ class SshUpdaterApp:
         self.combo_history_filter.bind("<<ComboboxSelected>>", lambda _e: self._refresh_history_tab())
 
         make_button(bar, "Refresh", self._refresh_history_tab, padx=12, pady=5).pack(
-            side="left", padx=(0, 14)
+            side="left", padx=(0, 12)
         )
+        tk.Label(bar, text="Search:", bg=BG_SURFACE, fg=FG_MUTED, font=FONT_SMALL).pack(
+            side="left", padx=(0, 6)
+        )
+        self.entry_history_search = make_entry(bar, self.var_history_search, width=22)
+        self.entry_history_search.pack(side="left", ipady=3, padx=(0, 12))
+        self.entry_history_search.bind("<KeyRelease>", lambda _e: self._refresh_history_tab())
+
         make_button(bar, "Export CSV", lambda: self._on_export_logs("csv"), padx=12, pady=5).pack(
             side="left", padx=(0, 6)
         )
@@ -660,7 +676,7 @@ class SshUpdaterApp:
         hist_wrap.grid_rowconfigure(0, weight=1)
         hist_wrap.grid_columnconfigure(0, weight=1)
 
-        hcols = ("time", "alias", "action", "status", "updates", "reboot", "duration")
+        hcols = ("time", "alias", "action", "status", "updates", "packages", "reboot", "duration")
         self.history_tree = ttk.Treeview(
             hist_wrap,
             columns=hcols,
@@ -669,13 +685,14 @@ class SshUpdaterApp:
             selectmode="browse",
         )
         hheadings = [
-            ("time", "Time", 150, 130, "w", False),
-            ("alias", "Alias", 145, 100, "w", False),
-            ("action", "Action", 80, 70, "center", False),
-            ("status", "Status", 185, 130, "w", True),
-            ("updates", "Updates", 95, 75, "w", False),
-            ("reboot", "Reboot", 200, 120, "w", True),
-            ("duration", "Duration", 85, 70, "e", False),
+            ("time", "Time", 145, 125, "w", False),
+            ("alias", "Alias", 130, 95, "w", False),
+            ("action", "Action", 75, 65, "center", False),
+            ("status", "Status", 145, 110, "w", False),
+            ("updates", "Updates", 75, 65, "w", False),
+            ("packages", "Packages", 210, 120, "w", True),
+            ("reboot", "Reboot", 160, 110, "w", True),
+            ("duration", "Duration", 80, 65, "e", False),
         ]
         for col_id, text, width, minw, anchor, stretch in hheadings:
             self.history_tree.heading(col_id, text=text, anchor=anchor)
@@ -899,12 +916,27 @@ class SshUpdaterApp:
             self.var_history_filter.set("All")
 
         alias_arg = None if selected_filter == "All" else selected_filter
+        search_q = self.var_history_search.get().strip().lower()
         entries = self.db.list_recent_logs(alias=alias_arg, limit=200)
 
         for item_id in self.history_tree.get_children():
             self.history_tree.delete(item_id)
 
         for entry in entries:
+            if search_q:
+                haystack = " ".join(
+                    [
+                        entry.alias,
+                        entry.action,
+                        entry.status,
+                        entry.error_message,
+                        *entry.packages,
+                        *entry.reboot_packages,
+                    ]
+                ).lower()
+                if search_q not in haystack:
+                    continue
+
             if entry.reboot_required:
                 pkgs = ", ".join(entry.reboot_packages)
                 reboot_text = f"YES ({pkgs})" if pkgs else "YES"
@@ -926,6 +958,12 @@ class SshUpdaterApp:
                 tag = "uptodate"
 
             updates_text = "-" if entry.action == "reboot" else str(entry.updates_found)
+            if entry.packages:
+                pkg_preview = ", ".join(entry.packages[:2])
+                if len(entry.packages) > 2:
+                    pkg_preview += f" (+{len(entry.packages) - 2} more)"
+            else:
+                pkg_preview = "-"
             self.history_tree.insert(
                 "",
                 tk.END,
@@ -936,6 +974,7 @@ class SshUpdaterApp:
                     entry.action,
                     entry.status,
                     updates_text,
+                    pkg_preview,
                     reboot_text,
                     f"{entry.duration_sec:.1f}s",
                 ),
@@ -964,6 +1003,10 @@ class SshUpdaterApp:
             header_lines.append(f"Reboot Packages: {', '.join(entry.reboot_packages)}")
         if entry.error_message:
             header_lines.append(f"Error: {entry.error_message}")
+        if entry.packages:
+            header_lines.append(f"Updated / Available Packages ({len(entry.packages)}):")
+            for pkg_line in entry.packages:
+                header_lines.append(f"  - {pkg_line}")
         header_lines.append("-" * 72)
         full_text = "\n".join(header_lines) + "\n" + (entry.output_log or "(no output captured)")
 
@@ -1104,11 +1147,62 @@ class SshUpdaterApp:
 
     def _start_update_check(self) -> None:
         def check_worker() -> None:
-            found = check_latest_release(APP_VERSION)
-            if found is not None:
-                self.ui_queue.put(("update_available", found[0], found[1]))
+            info = check_latest_release_info(APP_VERSION)
+            if info is not None:
+                self.ui_queue.put(("update_available", info))
 
         threading.Thread(target=check_worker, daemon=True).start()
+
+    def _on_update_badge_click(self) -> None:
+        release = self.available_release
+        if release is None or self.is_downloading_update:
+            return
+        if not release.asset_url or not release.checksums_url:
+            webbrowser.open(release.html_url)
+            return
+
+        action_note = (
+            "and launch the installer automatically"
+            if sys.platform == "win32"
+            else "into your local updates folder"
+        )
+        choice = messagebox.askyesnocancel(
+            f"Update Available ({release.tag})",
+            f"A new version ({release.tag}) is available.\n\n"
+            f"Click 'Yes' to download '{release.asset_name}', verify its SHA-256 checksum, {action_note}.\n"
+            f"Click 'No' to open the release page in your browser instead.",
+            parent=self.root,
+        )
+        if choice is None:
+            return
+        if not choice:
+            webbrowser.open(release.html_url)
+            return
+
+        self.is_downloading_update = True
+        self.lbl_update_badge.configure(text="Downloading...")
+        self._set_banner(
+            f"Downloading {release.asset_name} ({release.tag})...",
+            BG_INFO,
+            FG_INFO,
+            ACCENT_INFO,
+        )
+
+        def download_worker() -> None:
+            def on_prog(done: int, total: int) -> None:
+                self.ui_queue.put(("self_update_progress", done, total))
+
+            try:
+                verified_path = download_and_verify_release(
+                    release,
+                    resolve_data_dir() / "updates",
+                    on_progress=on_prog,
+                )
+                self.ui_queue.put(("self_update_done", verified_path))
+            except Exception as exc:
+                self.ui_queue.put(("self_update_error", str(exc)))
+
+        threading.Thread(target=download_worker, daemon=True).start()
 
     def _on_open_schedule(self) -> None:
         dlg = ScheduleDialog(self.root, self.db, self.db.list_groups())
@@ -1173,19 +1267,20 @@ class SshUpdaterApp:
         self.root.wait_window(dlg)
         if dlg.result is None:
             return
-        alias, pw, enabled, notes, distro_key, group_name, autoremove, security_only, health_cmd, pre_update_cmd = dlg.result
+        res = dlg.result
         try:
             self.db.add_server(
-                alias=alias,
-                sudo_password=pw or "",
-                enabled=enabled,
-                notes=notes,
-                distro=distro_key,
-                group_name=group_name,
-                autoremove=autoremove,
-                security_only=security_only,
-                health_check_cmd=health_cmd,
-                pre_update_cmd=pre_update_cmd,
+                alias=res.alias,
+                sudo_password=res.sudo_password or "",
+                enabled=res.enabled,
+                notes=res.notes,
+                distro=res.distro,
+                group_name=res.group_name,
+                autoremove=res.autoremove,
+                security_only=res.security_only,
+                health_check_cmd=res.health_check_cmd,
+                pre_update_cmd=res.pre_update_cmd,
+                exclude_packages=res.exclude_packages,
             )
             self._reload_servers_table()
         except Exception as exc:
@@ -1201,20 +1296,21 @@ class SshUpdaterApp:
         self.root.wait_window(dlg)
         if dlg.result is None:
             return
-        alias, pw, enabled, notes, distro_key, group_name, autoremove, security_only, health_cmd, pre_update_cmd = dlg.result
+        res = dlg.result
         try:
             self.db.update_server(
                 server_id=selected.id,
-                alias=alias,
-                sudo_password=pw,
-                enabled=enabled,
-                notes=notes,
-                distro=distro_key,
-                group_name=group_name,
-                autoremove=autoremove,
-                security_only=security_only,
-                health_check_cmd=health_cmd,
-                pre_update_cmd=pre_update_cmd,
+                alias=res.alias,
+                sudo_password=res.sudo_password,
+                enabled=res.enabled,
+                notes=res.notes,
+                distro=res.distro,
+                group_name=res.group_name,
+                autoremove=res.autoremove,
+                security_only=res.security_only,
+                health_check_cmd=res.health_check_cmd,
+                pre_update_cmd=res.pre_update_cmd,
+                exclude_packages=res.exclude_packages,
             )
             self._reload_servers_table()
         except Exception as exc:
@@ -1772,10 +1868,53 @@ class SshUpdaterApp:
                 elif kind == "rolling_reboot_all_done":
                     self._handle_rolling_reboot_all_done(item[1], item[2])
                 elif kind == "update_available":
-                    tag, url = item[1], item[2]
-                    self.lbl_update_badge.configure(text=f"Update {tag}")
-                    self.lbl_update_badge.bind("<Button-1>", lambda _e, u=url: webbrowser.open(u))
+                    info: ReleaseInfo = item[1]
+                    self.available_release = info
+                    self.lbl_update_badge.configure(text=f"Update {info.tag}")
+                    self.lbl_update_badge.bind("<Button-1>", lambda _e: self._on_update_badge_click())
                     self.lbl_update_badge.pack(side="left", padx=(6, 0))
+                elif kind == "self_update_progress":
+                    done_b, total_b = item[1], item[2]
+                    if total_b > 0:
+                        pct = min(100, int(done_b * 100 / total_b))
+                        self.lbl_update_badge.configure(text=f"Updating {pct}%")
+                elif kind == "self_update_done":
+                    verified_path: Path = item[1]
+                    self.is_downloading_update = False
+                    if self.available_release:
+                        self.lbl_update_badge.configure(text=f"Update {self.available_release.tag}")
+                    if sys.platform == "win32":
+                        self._set_banner(
+                            f"Verified SHA-256! Launching {verified_path.name}...",
+                            BG_SUCCESS,
+                            FG_SUCCESS,
+                            ACCENT_SUCCESS,
+                        )
+                        try:
+                            launch_windows_installer(verified_path)
+                            self._on_close()
+                            return
+                        except Exception as exc:
+                            messagebox.showerror("Installer Launch Failed", str(exc), parent=self.root)
+                    else:
+                        self._set_banner(
+                            f"Verified update saved: {verified_path}",
+                            BG_SUCCESS,
+                            FG_SUCCESS,
+                            ACCENT_SUCCESS,
+                        )
+                        messagebox.showinfo(
+                            "Verified Update Ready",
+                            f"Downloaded and verified SHA-256:\n{verified_path}",
+                            parent=self.root,
+                        )
+                elif kind == "self_update_error":
+                    self.is_downloading_update = False
+                    if self.available_release:
+                        self.lbl_update_badge.configure(text=f"Update {self.available_release.tag}")
+                    err_msg = item[1]
+                    self._set_banner(f"Update verification failed: {err_msg}", BG_ERROR, FG_ERROR, ACCENT_ERROR)
+                    messagebox.showerror("Update Failed", err_msg, parent=self.root)
         except queue.Empty:
             pass
         self._after_id = self.root.after(50, self._poll_queue)

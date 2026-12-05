@@ -1,10 +1,16 @@
 """Modern modal dialogs for adding/editing servers and importing ~/.ssh/config."""
 
+from dataclasses import dataclass, field
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from ssh_updater.domain.distros import get_distro, get_distro_by_label, list_distro_labels
+from ssh_updater.domain.distros import (
+    get_distro,
+    get_distro_by_label,
+    list_distro_labels,
+    parse_exclude_packages,
+)
 from ssh_updater.domain.models import ServerTarget
 from ssh_updater.infrastructure.db_store import DatabaseStore
 from ssh_updater.infrastructure.notifier import (
@@ -43,6 +49,23 @@ from ssh_updater.ui.theme import (
 DEFAULT_GROUPS = ("General", "Production", "Staging", "HomeLab")
 
 
+@dataclass
+class ServerFormResult:
+    """Validated values submitted from ServerDialog."""
+
+    alias: str
+    sudo_password: str | None
+    enabled: bool
+    notes: str
+    distro: str
+    group_name: str
+    autoremove: bool
+    security_only: bool
+    health_check_cmd: str
+    pre_update_cmd: str
+    exclude_packages: list[str] = field(default_factory=list)
+
+
 class ServerDialog(tk.Toplevel):
     """Modal dialog for adding or editing a server stored in SQLite."""
 
@@ -54,7 +77,7 @@ class ServerDialog(tk.Toplevel):
     ) -> None:
         super().__init__(parent)
         self.existing = existing
-        self.result: tuple[str, str | None, bool, str, str, str, bool, bool, str, str] | None = None
+        self.result: ServerFormResult | None = None
 
         self.title("Edit Server" if existing else "Add Server")
         self.configure(bg=BG_SURFACE)
@@ -80,6 +103,9 @@ class ServerDialog(tk.Toplevel):
         self.var_security_only = tk.BooleanVar(value=existing.security_only if existing else False)
         self.var_pre_update_cmd = tk.StringVar(value=existing.pre_update_cmd if existing else "")
         self.var_health_cmd = tk.StringVar(value=existing.health_check_cmd if existing else "")
+        self.var_exclude_pkgs = tk.StringVar(
+            value=", ".join(existing.exclude_packages) if (existing and existing.exclude_packages) else ""
+        )
         self.var_enabled = tk.BooleanVar(value=existing.enabled if existing else True)
         self.var_notes = tk.StringVar(value=existing.notes if existing else "")
 
@@ -229,6 +255,20 @@ class ServerDialog(tk.Toplevel):
         self.entry_health.grid(row=next_row, column=0, columnspan=2, sticky="ew", ipady=4, pady=(0, 10))
         next_row += 1
 
+        tk.Label(
+            body,
+            text="Exclude Packages (optional, comma-separated, e.g. postgresql, docker-ce)",
+            bg=BG_SURFACE,
+            fg=FG_MUTED,
+            font=FONT_SMALL,
+            anchor="w",
+        ).grid(row=next_row, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        next_row += 1
+
+        self.entry_exclude_pkgs = make_entry(body, self.var_exclude_pkgs, width=38)
+        self.entry_exclude_pkgs.grid(row=next_row, column=0, columnspan=2, sticky="ew", ipady=4, pady=(0, 10))
+        next_row += 1
+
         tk.Checkbutton(
             body,
             text="Security updates only (where supported)",
@@ -300,19 +340,26 @@ class ServerDialog(tk.Toplevel):
         else:
             pw_value = self.var_password.get()
 
+        try:
+            excludes = parse_exclude_packages(self.var_exclude_pkgs.get())
+        except ValueError as exc:
+            messagebox.showerror("Validation Error", str(exc), parent=self)
+            return
+
         group_name = self.var_group.get().strip() or "General"
         distro_key = get_distro_by_label(self.var_distro.get()).key
-        self.result = (
-            alias,
-            pw_value,
-            bool(self.var_enabled.get()),
-            self.var_notes.get().strip(),
-            distro_key,
-            group_name,
-            bool(self.var_autoremove.get()),
-            bool(self.var_security_only.get()),
-            self.var_health_cmd.get().strip(),
-            self.var_pre_update_cmd.get().strip(),
+        self.result = ServerFormResult(
+            alias=alias,
+            sudo_password=pw_value,
+            enabled=bool(self.var_enabled.get()),
+            notes=self.var_notes.get().strip(),
+            distro=distro_key,
+            group_name=group_name,
+            autoremove=bool(self.var_autoremove.get()),
+            security_only=bool(self.var_security_only.get()),
+            health_check_cmd=self.var_health_cmd.get().strip(),
+            pre_update_cmd=self.var_pre_update_cmd.get().strip(),
+            exclude_packages=excludes,
         )
         self.destroy()
 

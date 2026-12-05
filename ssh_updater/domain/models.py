@@ -16,6 +16,7 @@ class ServerTarget:
     security_only: bool = False
     health_check_cmd: str = ""
     pre_update_cmd: str = ""
+    exclude_packages: list[str] = field(default_factory=list)
     enabled: bool = True
     notes: str = ""
     last_run_at: str = ""

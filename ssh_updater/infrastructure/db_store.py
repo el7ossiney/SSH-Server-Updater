@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-from ssh_updater.domain.distros import get_distro
+from ssh_updater.domain.distros import get_distro, parse_exclude_packages
 from ssh_updater.infrastructure.env_loader import load_targets
 from ssh_updater.domain.models import RunLogEntry, ServerTarget
 from ssh_updater.infrastructure.secret_box import protect_secret, unprotect_secret
@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS servers (
     security_only INTEGER NOT NULL DEFAULT 0,
     health_check_cmd TEXT NOT NULL DEFAULT '',
     pre_update_cmd TEXT NOT NULL DEFAULT '',
+    exclude_packages TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
     notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
@@ -140,6 +141,10 @@ class DatabaseStore:
                     conn.execute(
                         "ALTER TABLE servers ADD COLUMN pre_update_cmd TEXT NOT NULL DEFAULT ''"
                     )
+                if "exclude_packages" not in cols:
+                    conn.execute(
+                        "ALTER TABLE servers ADD COLUMN exclude_packages TEXT NOT NULL DEFAULT ''"
+                    )
                 log_cols = {
                     str(row["name"])
                     for row in conn.execute("PRAGMA table_info(run_logs)").fetchall()
@@ -182,6 +187,7 @@ class DatabaseStore:
             security_only=bool(row["security_only"]),
             health_check_cmd=str(row["health_check_cmd"] or ""),
             pre_update_cmd=str(row["pre_update_cmd"] or ""),
+            exclude_packages=_decode_packages(str(row["exclude_packages"] or "")),
             enabled=bool(row["enabled"]),
             notes=str(row["notes"] or ""),
             last_run_at=str(row["last_run_at"] or ""),
@@ -333,6 +339,7 @@ class DatabaseStore:
         security_only: bool = False,
         health_check_cmd: str = "",
         pre_update_cmd: str = "",
+        exclude_packages: list[str] | None = None,
     ) -> int:
         """Insert a new server with OS-encrypted sudo password."""
         clean_alias = alias.strip()
@@ -341,6 +348,7 @@ class DatabaseStore:
 
         clean_group = (group_name or "").strip() or "General"
         distro_key = get_distro(distro).key
+        clean_excludes = parse_exclude_packages(exclude_packages)
         enc_blob = sqlite3.Binary(protect_secret(sudo_password))
         with closing(self._connect()) as conn:
             try:
@@ -354,8 +362,8 @@ class DatabaseStore:
                         INSERT INTO servers (
                             alias, sudo_password_enc, distro, group_name,
                             autoremove, security_only, health_check_cmd, pre_update_cmd,
-                            enabled, notes, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            exclude_packages, enabled, notes, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             clean_alias,
@@ -366,6 +374,7 @@ class DatabaseStore:
                             1 if security_only else 0,
                             health_check_cmd.strip(),
                             pre_update_cmd.strip(),
+                            _encode_packages(clean_excludes),
                             1 if enabled else 0,
                             notes.strip(),
                             _now_str(),
@@ -388,6 +397,7 @@ class DatabaseStore:
         security_only: bool = False,
         health_check_cmd: str = "",
         pre_update_cmd: str = "",
+        exclude_packages: list[str] | None = None,
     ) -> None:
         """Update server fields; preserve existing password if sudo_password is None."""
         clean_alias = alias.strip()
@@ -396,6 +406,7 @@ class DatabaseStore:
 
         clean_group = (group_name or "").strip() or "General"
         distro_key = get_distro(distro).key
+        clean_excludes = parse_exclude_packages(exclude_packages)
         with closing(self._connect()) as conn:
             try:
                 with conn:
@@ -409,7 +420,7 @@ class DatabaseStore:
                             UPDATE servers
                             SET alias = ?, distro = ?, group_name = ?, autoremove = ?,
                                 security_only = ?, health_check_cmd = ?, pre_update_cmd = ?,
-                                enabled = ?, notes = ?
+                                exclude_packages = ?, enabled = ?, notes = ?
                             WHERE id = ?
                             """,
                             (
@@ -420,6 +431,7 @@ class DatabaseStore:
                                 1 if security_only else 0,
                                 health_check_cmd.strip(),
                                 pre_update_cmd.strip(),
+                                _encode_packages(clean_excludes),
                                 1 if enabled else 0,
                                 notes.strip(),
                                 server_id,
@@ -432,7 +444,7 @@ class DatabaseStore:
                             UPDATE servers
                             SET alias = ?, sudo_password_enc = ?, distro = ?, group_name = ?,
                                 autoremove = ?, security_only = ?, health_check_cmd = ?,
-                                pre_update_cmd = ?, enabled = ?, notes = ?
+                                pre_update_cmd = ?, exclude_packages = ?, enabled = ?, notes = ?
                             WHERE id = ?
                             """,
                             (
@@ -444,6 +456,7 @@ class DatabaseStore:
                                 1 if security_only else 0,
                                 health_check_cmd.strip(),
                                 pre_update_cmd.strip(),
+                                _encode_packages(clean_excludes),
                                 1 if enabled else 0,
                                 notes.strip(),
                                 server_id,
