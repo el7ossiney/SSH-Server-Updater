@@ -11,6 +11,12 @@ from ssh_updater.domain.distros import (
     list_distro_labels,
     parse_exclude_packages,
 )
+from ssh_updater.domain.maintenance import (
+    WEEKDAYS,
+    MaintenanceWindow,
+    load_maintenance_window,
+    save_maintenance_window,
+)
 from ssh_updater.domain.models import ServerTarget
 from ssh_updater.infrastructure.db_store import DatabaseStore
 from ssh_updater.infrastructure.notifier import (
@@ -729,7 +735,15 @@ class SettingsDialog(tk.Toplevel):
         self.var_chat_id = tk.StringVar(value=cfg.telegram_chat_id)
         self.var_only_alert = tk.BooleanVar(value=cfg.only_on_alert)
 
-        self.title("Notification Settings")
+        maint = load_maintenance_window(db)
+        self.var_maint_enabled = tk.BooleanVar(value=maint.enabled)
+        self.var_maint_start = tk.StringVar(value=maint.start_hhmm)
+        self.var_maint_end = tk.StringVar(value=maint.end_hhmm)
+        self.var_maint_days: dict[str, tk.BooleanVar] = {
+            day: tk.BooleanVar(value=(day in maint.days)) for day in WEEKDAYS
+        }
+
+        self.title("Settings")
         self.configure(bg=BG_SURFACE)
         self.resizable(False, False)
         self.transient(parent)
@@ -853,15 +867,63 @@ class SettingsDialog(tk.Toplevel):
         tk.Frame(body, bg=BORDER, height=1).grid(row=10, column=0, columnspan=2, sticky="ew", pady=(0, 10))
         tk.Label(
             body,
+            text="Maintenance Window (Auto/Headless Safety)",
+            bg=BG_SURFACE,
+            fg=FG_PRIMARY,
+            font=FONT_SECTION,
+            anchor="w",
+        ).grid(row=11, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+
+        tk.Checkbutton(
+            body,
+            text="Only allow automatic updates inside maintenance window",
+            variable=self.var_maint_enabled,
+            bg=BG_SURFACE,
+            fg=FG_PRIMARY,
+            selectcolor=BG_CANVAS,
+            activebackground=BG_SURFACE,
+            activeforeground=FG_PRIMARY,
+            font=FONT_UI,
+        ).grid(row=12, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+        times_row = tk.Frame(body, bg=BG_SURFACE)
+        times_row.grid(row=13, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        tk.Label(times_row, text="Start (HH:MM):", bg=BG_SURFACE, fg=FG_MUTED, font=FONT_SMALL).pack(
+            side="left", padx=(0, 6)
+        )
+        make_entry(times_row, self.var_maint_start, width=8).pack(side="left", ipady=3, padx=(0, 14))
+        tk.Label(times_row, text="End (HH:MM):", bg=BG_SURFACE, fg=FG_MUTED, font=FONT_SMALL).pack(
+            side="left", padx=(0, 6)
+        )
+        make_entry(times_row, self.var_maint_end, width=8).pack(side="left", ipady=3)
+
+        days_row = tk.Frame(body, bg=BG_SURFACE)
+        days_row.grid(row=14, column=0, columnspan=2, sticky="w", pady=(0, 14))
+        for day in WEEKDAYS:
+            tk.Checkbutton(
+                days_row,
+                text=day,
+                variable=self.var_maint_days[day],
+                bg=BG_SURFACE,
+                fg=FG_PRIMARY,
+                selectcolor=BG_CANVAS,
+                activebackground=BG_SURFACE,
+                activeforeground=FG_PRIMARY,
+                font=FONT_SMALL,
+            ).pack(side="left", padx=(0, 4))
+
+        tk.Frame(body, bg=BORDER, height=1).grid(row=15, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        tk.Label(
+            body,
             text="Profile Backup & Restore (No Passwords)",
             bg=BG_SURFACE,
             fg=FG_PRIMARY,
             font=FONT_SECTION,
             anchor="w",
-        ).grid(row=11, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        ).grid(row=16, column=0, columnspan=2, sticky="ew", pady=(0, 8))
 
         backup_bar = tk.Frame(body, bg=BG_SURFACE)
-        backup_bar.grid(row=12, column=0, columnspan=2, sticky="ew")
+        backup_bar.grid(row=17, column=0, columnspan=2, sticky="ew")
         make_button(
             backup_bar,
             "Export Profile (JSON)",
@@ -912,6 +974,18 @@ class SettingsDialog(tk.Toplevel):
             messagebox.showinfo("Nothing Enabled", "Enable desktop or webhook notifications first.", parent=self)
 
     def _on_save(self) -> None:
+        selected_days = tuple(day for day in WEEKDAYS if self.var_maint_days[day].get())
+        maint_win = MaintenanceWindow(
+            enabled=bool(self.var_maint_enabled.get()),
+            start_hhmm=self.var_maint_start.get().strip(),
+            end_hhmm=self.var_maint_end.get().strip(),
+            days=selected_days,
+        )
+        try:
+            save_maintenance_window(self.db, maint_win)
+        except ValueError as exc:
+            messagebox.showerror("Invalid Maintenance Window", str(exc), parent=self)
+            return
         save_notification_config(self.db, self._current_config())
         self.saved = True
         self.destroy()

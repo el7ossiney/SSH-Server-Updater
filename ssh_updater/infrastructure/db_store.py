@@ -8,8 +8,9 @@ from pathlib import Path
 import sqlite3
 
 from ssh_updater.domain.distros import get_distro, parse_exclude_packages
+from ssh_updater.domain.models import CommandSnippet, RunLogEntry, ServerTarget
 from ssh_updater.infrastructure.env_loader import load_targets
-from ssh_updater.domain.models import RunLogEntry, ServerTarget
+from ssh_updater.infrastructure.report_html import export_logs_html as render_logs_html
 from ssh_updater.infrastructure.secret_box import protect_secret, unprotect_secret
 
 
@@ -64,6 +65,14 @@ CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL DEFAULT '',
     secret_enc BLOB NOT NULL DEFAULT X''
+);
+
+CREATE TABLE IF NOT EXISTS command_snippets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    command TEXT NOT NULL,
+    use_sudo INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_run_logs_alias_id ON run_logs (alias, id DESC);
@@ -166,6 +175,19 @@ class DatabaseStore:
                         "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?, ?)",
                         (str(row["group_name"]).strip(), now),
                     )
+                snip_count = conn.execute("SELECT COUNT(*) AS cnt FROM command_snippets").fetchone()
+                if snip_count and int(snip_count["cnt"]) == 0:
+                    defaults = (
+                        ("Uptime & Load", "uptime", 0),
+                        ("Disk Usage", "df -h / /boot 2>/dev/null || df -h /", 0),
+                        ("Memory Usage", "free -h", 0),
+                        ("Failed Systemd Units", "systemctl --failed --no-pager", 0),
+                    )
+                    for name, cmd, use_sudo in defaults:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO command_snippets (name, command, use_sudo, created_at) VALUES (?, ?, ?, ?)",
+                            (name, cmd, use_sudo, now),
+                        )
 
     @staticmethod
     def _row_to_server(row: sqlite3.Row) -> ServerTarget:
@@ -753,6 +775,67 @@ class DatabaseStore:
         if row is None or not row["secret_enc"]:
             return ""
         return unprotect_secret(bytes(row["secret_enc"]))
+
+    def export_logs_html(
+        self,
+        dest_path: Path,
+        alias: str | None = None,
+        limit: int = 1000,
+    ) -> int:
+        """Export run logs to a self-contained HTML5 report and return the row count."""
+        entries = self._query_full_logs(alias=alias, limit=limit)
+        return render_logs_html(entries, dest_path)
+
+    def list_snippets(self) -> list[CommandSnippet]:
+        """Return saved Fleet Console command snippets ordered by name."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT id, name, command, use_sudo FROM command_snippets ORDER BY LOWER(name) ASC"
+            ).fetchall()
+        return [
+            CommandSnippet(
+                id=int(r["id"]),
+                name=str(r["name"]),
+                command=str(r["command"]),
+                use_sudo=bool(r["use_sudo"]),
+            )
+            for r in rows
+        ]
+
+    def save_snippet(self, name: str, command: str, use_sudo: bool = False) -> int:
+        """Create or update a named Fleet Console command snippet."""
+        clean_name = (name or "").strip()
+        clean_cmd = (command or "").strip()
+        if not clean_name:
+            raise ValueError("Snippet name is required.")
+        if not clean_cmd:
+            raise ValueError("Snippet command is required.")
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO command_snippets (name, command, use_sudo, created_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(name) DO UPDATE SET
+                        command = excluded.command,
+                        use_sudo = excluded.use_sudo
+                    """,
+                    (clean_name, clean_cmd, 1 if use_sudo else 0, _now_str()),
+                )
+                row = conn.execute(
+                    "SELECT id FROM command_snippets WHERE LOWER(name) = LOWER(?)",
+                    (clean_name,),
+                ).fetchone()
+                return int(row["id"]) if row else 0
+
+    def delete_snippet(self, name: str) -> None:
+        """Delete a Fleet Console command snippet by name."""
+        clean_name = (name or "").strip()
+        if not clean_name:
+            return
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute("DELETE FROM command_snippets WHERE LOWER(name) = LOWER(?)", (clean_name,))
 
     def set_secret_setting(self, key: str, plaintext: str) -> None:
         """Encrypt and persist a secret setting in app_settings."""

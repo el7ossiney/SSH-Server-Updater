@@ -4,8 +4,13 @@
 
 A modern, cross-platform desktop & CLI updater (Tkinter + SQLite + OpenSSH) for managing updates, security patches, health checks, and reboot detection across multiple Linux servers using your existing `~/.ssh/config` aliases.
 
-## Features (v2.2.0)
+## Features (v3.0.0)
 
+- **Fleet Console & Saved Snippets**: Run ad-hoc commands (with optional `sudo`) across groups or multi-selected servers in parallel, manage reusable command snippets in SQLite, and export results.
+- **Health & Inventory View**: Collect OS, kernel, uptime, `/` disk usage, RAM %, and load average in parallel across your fleet with warning/critical thresholds and CSV export.
+- **Multi-Select Dashboard + Live Search & Status Filters**: Select multiple servers (`Ctrl/Shift+Click`) for batch runs or rolling reboots and filter instantly by keyword or status.
+- **Self-Contained HTML Execution Reports**: Generate print-ready, XSS-safe HTML5 audit reports from **Logs History** or `--html-report <path>`.
+- **Maintenance Window Guard**: Configure allowed hours and days (including overnight windows) for automatic/headless updates (returns exit code `3` outside window unless `--ignore-maintenance` is passed).
 - **Verified In-App Self-Updater**: Detects new GitHub Releases, downloads the platform release artifact and `SHA256SUMS.txt` over HTTPS, verifies the SHA-256 checksum fail-closed, and launches the Windows installer directly.
 - **Package Exclude / Hold**: Configure comma-separated packages to exclude/hold per server across `apt`, `dnf`, `yum`, `pacman`, `zypper`, and `apk` with strict name validation.
 - **Logs History Package Viewer & Search**: Inspect exact updated/available package lists per run in **Logs History** with live keyword filtering across aliases, statuses, errors, and packages.
@@ -51,8 +56,11 @@ python main.py --headless --check-only --group Production --notify
 # Upgrade all enabled servers in parallel with security updates only
 python main.py --headless --security-only --parallel 5 --notify
 
-# Upgrade Production using canary-first, stop-on-error, rolling reboot, and JSON output
-python main.py --headless --group Production --canary --stop-on-error --rolling-reboot --json
+# Upgrade Production using canary-first, stop-on-error, rolling reboot, HTML report, and JSON output
+python main.py --headless --group Production --canary --stop-on-error --rolling-reboot --html-report report.html --json
+
+# Override an enabled maintenance window in an emergency
+python main.py --headless --ignore-maintenance
 
 # Export / import non-secret profile JSON
 python main.py --headless --export-profile backup.json
@@ -85,29 +93,31 @@ SSH-Server-Updater/
 ├── installer/
 │   └── windows/
 │       └── SSH-Server-Updater.iss # Inno Setup Windows installer script
+├── CODE_SIGNING_POLICY.md       # SignPath Foundation code signing policy
+├── PRIVACY.md                   # Local-first privacy statement
 ├── ssh_updater/
 │   ├── __init__.py              # Version & path helpers
 │   ├── domain/
-│   │   ├── models.py            # Dataclasses (ServerTarget, ServerRunResult, RunLogEntry)
-│   │   └── distros.py           # Distro scripts, security filters, disk preflight
+│   │   ├── models.py            # Dataclasses (ServerTarget, RunLogEntry, Fleet/Health)
+│   │   ├── distros.py           # Distro scripts, exclusions, health probe, disk preflight
+│   │   └── maintenance.py       # Allowed update window validation & overnight logic
 │   ├── infrastructure/
-│   │   ├── db_store.py          # SQLite persistence & migrations
+│   │   ├── db_store.py          # SQLite persistence, migrations & command snippets
 │   │   ├── env_loader.py        # Legacy .env target loader
 │   │   ├── notifier.py          # Desktop notifications & Discord/Slack/Telegram webhooks
 │   │   ├── profile_io.py        # Non-secret JSON profile export/import
+│   │   ├── report_html.py       # Self-contained HTML5 audit report renderer
 │   │   ├── scheduler.py         # Windows Task Scheduler & POSIX crontab helper
 │   │   ├── secret_box.py        # DPAPI (Windows), Keychain (macOS), libsecret (Linux)
 │   │   ├── ssh_config_parser.py # ~/.ssh/config alias discovery
-│   │   ├── ssh_runner.py        # OpenSSH execution, hooks, reconnect & scrubbing
-│   │   └── update_checker.py    # GitHub Releases version checker
-├── CODE_SIGNING_POLICY.md       # SignPath Foundation code signing policy
-└── PRIVACY.md                   # Local-first privacy statement
+│   │   ├── ssh_runner.py        # OpenSSH execution, hooks, adhoc, health & scrubbing
+│   │   └── update_checker.py    # GitHub Releases version checker & SHA-256 verifier
 │   ├── application/
-│   │   ├── batch_runner.py      # Shared parallel worker pool & SQLite log writer
+│   │   ├── batch_runner.py      # Shared parallel workers, fleet & health sweep
 │   │   └── cli.py               # Headless CLI argument parser & runner
 │   └── ui/
 │       ├── app.py               # Tkinter desktop application & navigation
-│       ├── dialogs.py           # Modal dialogs (Server, Groups, Import, Settings)
+│       ├── dialogs.py           # Modal dialogs (Server, Groups, Import, Schedule, Settings)
 │       └── theme.py             # Color palette & ttk styles
 └── tests/
     └── test_updater.py          # Unit test suite

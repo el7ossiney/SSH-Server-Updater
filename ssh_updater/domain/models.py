@@ -64,3 +64,44 @@ class RunLogEntry:
     output_log: str = ""
     packages: list[str] = field(default_factory=list)
     id: int | None = None
+
+
+@dataclass
+class CommandSnippet:
+    """Saved ad-hoc command template for Fleet Console."""
+
+    name: str
+    command: str
+    use_sudo: bool = False
+    id: int | None = None
+
+
+@dataclass
+class FleetCommandResult:
+    """Outcome of running an ad-hoc SSH command on one server."""
+
+    alias: str
+    success: bool
+    exit_code: int
+    output: str = ""
+    error_message: str = ""
+    duration_sec: float = 0.0
+    cancelled: bool = False
+
+
+@dataclass
+class ServerHealthSnapshot:
+    """Point-in-time OS, disk, memory, uptime, and load snapshot for one server."""
+
+    alias: str
+    success: bool
+    os_name: str = ""
+    kernel: str = ""
+    uptime: str = ""
+    disk_used_pct: int = -1
+    disk_free: str = ""
+    mem_used_pct: int = -1
+    mem_summary: str = ""
+    load_avg: str = ""
+    error_message: str = ""
+    checked_at: str = ""

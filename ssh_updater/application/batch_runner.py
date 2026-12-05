@@ -6,7 +6,13 @@ import threading
 import time
 from typing import Callable
 
-from ssh_updater.domain.models import RunLogEntry, ServerRunResult, ServerTarget
+from ssh_updater.domain.models import (
+    FleetCommandResult,
+    RunLogEntry,
+    ServerHealthSnapshot,
+    ServerRunResult,
+    ServerTarget,
+)
 from ssh_updater.infrastructure.db_store import DatabaseStore
 from ssh_updater.infrastructure.ssh_runner import SshAliasRunner, scrub_secret
 
@@ -254,3 +260,87 @@ def run_rolling_reboot(
             break
 
     return outcomes
+
+
+def run_fleet_command(
+    targets: list[ServerTarget],
+    runner: SshAliasRunner,
+    command: str,
+    workers: int,
+    use_sudo: bool = False,
+    cancel_event: threading.Event | None = None,
+    on_server_start: Callable[[int, int, ServerTarget], None] | None = None,
+    on_output: Callable[[ServerTarget, str], None] | None = None,
+    on_server_done: Callable[[FleetCommandResult], None] | None = None,
+) -> list[FleetCommandResult]:
+    """Run an ad-hoc SSH command in parallel across target servers."""
+    if not targets:
+        return []
+
+    total = len(targets)
+    effective_workers = 1 if total <= 1 else max(1, min(int(workers), total))
+    cancel_ev = cancel_event or threading.Event()
+    results: list[FleetCommandResult] = []
+    lock = threading.Lock()
+
+    def exec_one(idx: int, target: ServerTarget) -> None:
+        if cancel_ev.is_set():
+            return
+        if on_server_start is not None:
+            on_server_start(idx, total, target)
+
+        def handle_line(line: str) -> None:
+            if on_output is not None:
+                on_output(target, line)
+
+        res = runner.run_adhoc_command(
+            target=target,
+            command=command,
+            use_sudo=use_sudo,
+            on_output=handle_line,
+            cancel_event=cancel_ev,
+        )
+        with lock:
+            results.append(res)
+        if on_server_done is not None:
+            on_server_done(res)
+
+    with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+        futures = [pool.submit(exec_one, idx, target) for idx, target in enumerate(targets)]
+        for fut in as_completed(futures):
+            fut.result()
+
+    return results
+
+
+def run_health_sweep(
+    targets: list[ServerTarget],
+    runner: SshAliasRunner,
+    workers: int,
+    cancel_event: threading.Event | None = None,
+    on_server_done: Callable[[ServerHealthSnapshot], None] | None = None,
+) -> list[ServerHealthSnapshot]:
+    """Collect ServerHealthSnapshot in parallel across target servers."""
+    if not targets:
+        return []
+
+    effective_workers = 1 if len(targets) <= 1 else max(1, min(int(workers), len(targets)))
+    cancel_ev = cancel_event or threading.Event()
+    snapshots: list[ServerHealthSnapshot] = []
+    lock = threading.Lock()
+
+    def scan_one(target: ServerTarget) -> None:
+        if cancel_ev.is_set():
+            return
+        snap = runner.collect_health_snapshot(target=target, cancel_event=cancel_ev)
+        with lock:
+            snapshots.append(snap)
+        if on_server_done is not None:
+            on_server_done(snap)
+
+    with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+        futures = [pool.submit(scan_one, target) for target in targets]
+        for fut in as_completed(futures):
+            fut.result()
+
+    return snapshots

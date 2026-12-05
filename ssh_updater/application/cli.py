@@ -8,6 +8,7 @@ import threading
 
 from ssh_updater import APP_VERSION, resolve_data_dir
 from ssh_updater.application.batch_runner import resolve_run_status, run_batch, run_rolling_reboot
+from ssh_updater.domain.maintenance import is_within_window, load_maintenance_window
 from ssh_updater.domain.models import ServerRunResult
 from ssh_updater.infrastructure.db_store import DatabaseStore
 from ssh_updater.infrastructure.notifier import load_notification_config, notify_batch_summary
@@ -38,6 +39,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--export-profile", default="", help="Export non-secret profile JSON to path and exit.")
     parser.add_argument("--import-profile", default="", help="Import profile JSON from path and exit.")
     parser.add_argument("--overwrite-profile", action="store_true", help="Overwrite existing servers during import.")
+    parser.add_argument("--html-report", default="", help="Export execution summary report as HTML file.")
+    parser.add_argument("--ignore-maintenance", action="store_true", help="Bypass configured maintenance window.")
     parser.add_argument("--db", default="", help="Path to SQLite updater.db file.")
     return parser
 
@@ -98,6 +101,27 @@ def run_cli(
     profile_code = _handle_profile_cli(args, db)
     if profile_code is not None:
         return profile_code
+
+    if not args.check_only and not args.ignore_maintenance:
+        maint = load_maintenance_window(db)
+        allowed, reason = is_within_window(maint)
+        if not allowed:
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "version": APP_VERSION,
+                            "mode": "update",
+                            "skipped_maintenance": True,
+                            "error": reason,
+                            "results": [],
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print(f"Update skipped: {reason}", file=sys.stderr)
+            return 3
 
     active_runner = runner or SshAliasRunner()
 
@@ -164,6 +188,9 @@ def run_cli(
 
     if args.notify:
         notify_batch_summary(load_notification_config(db), results, check_only=args.check_only)
+
+    if args.html_report.strip():
+        db.export_logs_html(Path(args.html_report.strip()))
 
     failed = sum(1 for r in results if not r.success)
     reboot_failed = sum(1 for _a, ok, _m in rolling_outcomes if not ok)

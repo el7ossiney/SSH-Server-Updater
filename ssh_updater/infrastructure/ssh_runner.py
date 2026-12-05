@@ -1,13 +1,23 @@
 """SSH alias runner using OpenSSH CLI for multi-distro updates, checks, and reboots."""
 
+from datetime import datetime
 import subprocess
 import sys
 import threading
 import time
 from typing import Any, Callable
 
-from ssh_updater.domain.distros import build_test_connection_script, build_update_script
-from ssh_updater.domain.models import ServerRunResult, ServerTarget
+from ssh_updater.domain.distros import (
+    build_health_snapshot_script,
+    build_test_connection_script,
+    build_update_script,
+)
+from ssh_updater.domain.models import (
+    FleetCommandResult,
+    ServerHealthSnapshot,
+    ServerRunResult,
+    ServerTarget,
+)
 
 
 SUDO_AUTH_FAILURE_MARKERS = (
@@ -572,3 +582,154 @@ class SshAliasRunner:
         distro_part = probe["distro"] or "unknown"
         disk_part = probe["disk"] or "?"
         return True, f"Connected — {os_part} ({distro_part}), {disk_part} free on /, sudo verified.", probe["distro"]
+
+    def run_adhoc_command(
+        self,
+        target: ServerTarget,
+        command: str,
+        use_sudo: bool,
+        on_output: Callable[[str], None],
+        cancel_event: threading.Event,
+    ) -> FleetCommandResult:
+        """Execute an ad-hoc command on a single SSH alias with optional sudo."""
+        alias = target.alias.strip()
+        clean_cmd = (command or "").strip()
+        if not alias:
+            return FleetCommandResult(alias=alias, success=False, exit_code=1, error_message="Empty SSH alias.")
+        if not clean_cmd:
+            return FleetCommandResult(alias=alias, success=False, exit_code=1, error_message="Command is empty.")
+        if cancel_event.is_set():
+            return FleetCommandResult(
+                alias=alias, success=False, exit_code=1, error_message="Operation cancelled.", cancelled=True
+            )
+
+        t0 = time.monotonic()
+        if use_sudo:
+            remote_cmd = self._wrap_remote_command(clean_cmd, target.sudo_password, shell_wrap=False)
+            stdin_secret = target.sudo_password
+        else:
+            remote_cmd = clean_cmd
+            stdin_secret = ""
+
+        cmd = self._build_ssh_command(alias, remote_cmd)
+        lines: list[str] = []
+
+        def handle_line(line: str) -> None:
+            clean = scrub_secret(line, target.sudo_password)
+            lines.append(clean)
+            on_output(clean)
+
+        try:
+            exit_code = self._run_process(cmd, stdin_secret, handle_line, cancel_event)
+        except Exception as exc:
+            return FleetCommandResult(
+                alias=alias,
+                success=False,
+                exit_code=1,
+                output=scrub_secret("".join(lines), target.sudo_password),
+                error_message=f"Failed to start ssh: {exc}",
+                duration_sec=round(time.monotonic() - t0, 2),
+            )
+
+        duration = round(time.monotonic() - t0, 2)
+        output_text = scrub_secret("".join(lines), target.sudo_password)
+        if cancel_event.is_set():
+            return FleetCommandResult(
+                alias=alias,
+                success=False,
+                exit_code=exit_code,
+                output=output_text,
+                error_message="Operation cancelled.",
+                duration_sec=duration,
+                cancelled=True,
+            )
+
+        if exit_code != 0:
+            return FleetCommandResult(
+                alias=alias,
+                success=False,
+                exit_code=exit_code,
+                output=output_text,
+                error_message=_classify_error(output_text, exit_code),
+                duration_sec=duration,
+            )
+
+        return FleetCommandResult(
+            alias=alias,
+            success=True,
+            exit_code=0,
+            output=output_text,
+            duration_sec=duration,
+        )
+
+    def collect_health_snapshot(
+        self,
+        target: ServerTarget,
+        cancel_event: threading.Event,
+    ) -> ServerHealthSnapshot:
+        """Collect OS, kernel, uptime, disk, memory, and load snapshot without sudo."""
+        alias = target.alias.strip()
+        checked_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if not alias:
+            return ServerHealthSnapshot(
+                alias=alias, success=False, error_message="Empty SSH alias.", checked_at=checked_at
+            )
+        if cancel_event.is_set():
+            return ServerHealthSnapshot(
+                alias=alias, success=False, error_message="Scan cancelled.", checked_at=checked_at
+            )
+
+        remote_cmd = f"sh -c '{build_health_snapshot_script()}'"
+        cmd = self._build_ssh_command(alias, remote_cmd)
+        data: dict[str, str] = {}
+        captured_lines: list[str] = []
+
+        def handle_line(line: str) -> None:
+            stripped = line.rstrip("\r\n")
+            if stripped.startswith("__HEALTH_") and ":" in stripped:
+                key, val = stripped.split(":", 1)
+                data[key] = val.strip()
+            else:
+                captured_lines.append(line)
+
+        try:
+            exit_code = self._run_process(cmd, "", handle_line, cancel_event)
+        except Exception as exc:
+            return ServerHealthSnapshot(
+                alias=alias, success=False, error_message=f"Failed to start ssh: {exc}", checked_at=checked_at
+            )
+
+        if cancel_event.is_set():
+            return ServerHealthSnapshot(
+                alias=alias, success=False, error_message="Scan cancelled.", checked_at=checked_at
+            )
+        if exit_code != 0:
+            return ServerHealthSnapshot(
+                alias=alias,
+                success=False,
+                error_message=_classify_error("".join(captured_lines), exit_code),
+                checked_at=checked_at,
+            )
+
+        try:
+            disk_pct = int(data.get("__HEALTH_DISK_PCT__", "-1"))
+        except ValueError:
+            disk_pct = -1
+        try:
+            mem_pct = int(data.get("__HEALTH_MEM_PCT__", "-1"))
+        except ValueError:
+            mem_pct = -1
+
+        return ServerHealthSnapshot(
+            alias=alias,
+            success=True,
+            os_name=data.get("__HEALTH_OS__", "Linux"),
+            kernel=data.get("__HEALTH_KERNEL__", ""),
+            uptime=data.get("__HEALTH_UPTIME__", ""),
+            disk_used_pct=disk_pct,
+            disk_free=data.get("__HEALTH_DISK_FREE__", ""),
+            mem_used_pct=mem_pct,
+            mem_summary=data.get("__HEALTH_MEM_SUM__", ""),
+            load_avg=data.get("__HEALTH_LOAD__", ""),
+            checked_at=checked_at,
+        )

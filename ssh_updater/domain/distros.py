@@ -425,6 +425,52 @@ def build_test_connection_script() -> str:
     )
 
 
+def build_health_snapshot_script() -> str:
+    """Return a single-line POSIX sh script collecting OS, kernel, uptime, disk, RAM, and load."""
+    return (
+        'PRETTY_NAME=""; '
+        "if [ -f /etc/os-release ]; then . /etc/os-release; fi; "
+        'echo "__HEALTH_OS__:${PRETTY_NAME:-Linux}"; '
+        'echo "__HEALTH_KERNEL__:$(uname -r 2>/dev/null || echo unknown)"; '
+        'UP=$(uptime -p 2>/dev/null || uptime 2>/dev/null || echo unknown); '
+        'echo "__HEALTH_UPTIME__:$UP"; '
+        "set -- $(df -Pk / 2>/dev/null | tail -n 1); "
+        "AVAIL_KB=${4:-0}; PCT_RAW=${5:-0}; PCT=${PCT_RAW%%%}; "
+        'case "$AVAIL_KB" in *[!0-9]*|"") AVAIL_KB=0 ;; esac; '
+        'case "$PCT" in *[!0-9]*|"") PCT=-1 ;; esac; '
+        "MB=$((AVAIL_KB / 1024)); "
+        'echo "__HEALTH_DISK_PCT__:$PCT"; '
+        'echo "__HEALTH_DISK_FREE__:${MB}MB"; '
+        "MT=0; MA=0; MF=0; MB_MEM=0; MC=0; "
+        "if [ -r /proc/meminfo ]; then "
+        "while read -r k v _; do "
+        'case "$k" in '
+        "MemTotal:) MT=$v ;; "
+        "MemAvailable:) MA=$v ;; "
+        "MemFree:) MF=$v ;; "
+        "Buffers:) MB_MEM=$v ;; "
+        "Cached:) MC=$v ;; "
+        "esac; "
+        "done < /proc/meminfo; "
+        "fi; "
+        'if [ "$MT" -gt 0 ]; then '
+        'if [ "$MA" -gt 0 ]; then AV=$MA; else AV=$((MF + MB_MEM + MC)); fi; '
+        "USED=$((MT - AV)); "
+        'if [ "$USED" -lt 0 ]; then USED=0; fi; '
+        "MPCT=$((USED * 100 / MT)); "
+        "UM=$((USED / 1024)); TM=$((MT / 1024)); "
+        'echo "__HEALTH_MEM_PCT__:$MPCT"; '
+        'echo "__HEALTH_MEM_SUM__:${UM}/${TM}MB"; '
+        "else "
+        'echo "__HEALTH_MEM_PCT__:-1"; '
+        'echo "__HEALTH_MEM_SUM__:N/A"; '
+        "fi; "
+        'L1=""; L2=""; L3=""; '
+        "if [ -r /proc/loadavg ]; then read -r L1 L2 L3 _ < /proc/loadavg; fi; "
+        'echo "__HEALTH_LOAD__:${L1:-?} ${L2:-?} ${L3:-?}"'
+    )
+
+
 def list_distro_labels() -> list[str]:
     """Return ordered UI display labels for all supported distributions."""
     return [spec.label for spec in DISTROS]

@@ -19,16 +19,28 @@ import urllib.error
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ssh_updater import APP_VERSION, resolve_data_dir
-from ssh_updater.application.batch_runner import run_batch, run_rolling_reboot
+from ssh_updater.application.batch_runner import (
+    run_batch,
+    run_fleet_command,
+    run_health_sweep,
+    run_rolling_reboot,
+)
 from ssh_updater.application.cli import run_cli
 from ssh_updater.domain.distros import (
     DISTROS,
+    build_health_snapshot_script,
     build_test_connection_script,
     build_update_script,
     get_distro,
     get_distro_by_label,
     list_distro_labels,
     parse_exclude_packages,
+)
+from ssh_updater.domain.maintenance import (
+    MaintenanceWindow,
+    is_within_window,
+    load_maintenance_window,
+    save_maintenance_window,
 )
 from ssh_updater.domain.models import RunLogEntry, ServerRunResult, ServerTarget
 import ssh_updater.infrastructure.db_store as db_store_module
@@ -1971,6 +1983,184 @@ class TestV22Features(unittest.TestCase):
                     tmp_dir,
                     opener=fake_dl_opener,
                 )
+
+
+class TestV30Features(unittest.TestCase):
+    def test_command_snippets_seeding_crud_and_fleet_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseStore(Path(tmp) / "snippets.db")
+            defaults = db.list_snippets()
+            self.assertGreaterEqual(len(defaults), 4)
+            names = [s.name for s in defaults]
+            self.assertIn("Uptime & Load", names)
+
+            sid = db.save_snippet("Docker PS", "docker ps --format '{{.Names}}'", use_sudo=True)
+            self.assertGreater(sid, 0)
+            db.save_snippet("docker ps", "docker ps -a", use_sudo=False)
+            updated = [s for s in db.list_snippets() if s.name.lower() == "docker ps"][0]
+            self.assertEqual(updated.command, "docker ps -a")
+            self.assertFalse(updated.use_sudo)
+
+            db.delete_snippet("docker ps")
+            self.assertFalse(any(s.name.lower() == "docker ps" for s in db.list_snippets()))
+
+        # Ad-hoc + Fleet command scrubs sudo_password and aggregates results
+        secret_pw = "My$uperSecret99"
+        procs = [
+            FakePopenProcess(lines=[f"up 10 days {secret_pw}\n".encode("utf-8")], exit_code=0),
+            FakePopenProcess(lines=[b"permission denied\n"], exit_code=1),
+        ]
+        runner = SshAliasRunner(popen_factory=lambda *_a, **_kw: procs.pop(0))
+        results = run_fleet_command(
+            targets=[
+                ServerTarget(alias="web1", sudo_password=secret_pw),
+                ServerTarget(alias="db1", sudo_password="pw"),
+            ],
+            runner=runner,
+            command="uptime",
+            workers=1,
+            use_sudo=True,
+        )
+        self.assertEqual(len(results), 2)
+        self.assertTrue(results[0].success)
+        self.assertNotIn(secret_pw, results[0].output)
+        self.assertIn("***", results[0].output)
+        self.assertFalse(results[1].success)
+        self.assertEqual(results[1].exit_code, 1)
+
+    def test_health_snapshot_script_and_sweep(self) -> None:
+        probe = build_health_snapshot_script()
+        self.assertNotIn("'", probe)
+        self.assertNotIn("\n", probe)
+        for marker in (
+            "__HEALTH_OS__:",
+            "__HEALTH_KERNEL__:",
+            "__HEALTH_UPTIME__:",
+            "__HEALTH_DISK_PCT__:",
+            "__HEALTH_DISK_FREE__:",
+            "__HEALTH_MEM_PCT__:",
+            "__HEALTH_MEM_SUM__:",
+            "__HEALTH_LOAD__:",
+        ):
+            self.assertIn(marker, probe)
+
+        procs = [
+            FakePopenProcess(
+                lines=[
+                    b"__HEALTH_OS__:Ubuntu 24.04.1 LTS\n",
+                    b"__HEALTH_KERNEL__:6.8.0-45-generic\n",
+                    b"__HEALTH_UPTIME__:up 3 weeks, 2 days\n",
+                    b"__HEALTH_DISK_PCT__:42\n",
+                    b"__HEALTH_DISK_FREE__:28400MB\n",
+                    b"__HEALTH_MEM_PCT__:61\n",
+                    b"__HEALTH_MEM_SUM__:2440/4000MB\n",
+                    b"__HEALTH_LOAD__:0.15 0.20 0.18\n",
+                ],
+                exit_code=0,
+            ),
+            FakePopenProcess(lines=[b"ssh: connect to host db1: Connection timed out\n"], exit_code=255),
+        ]
+        snaps = run_health_sweep(
+            targets=[ServerTarget(alias="web1"), ServerTarget(alias="db1")],
+            runner=SshAliasRunner(popen_factory=lambda *_a, **_kw: procs.pop(0)),
+            workers=1,
+        )
+        self.assertEqual(len(snaps), 2)
+        s0, s1 = snaps[0], snaps[1]
+        self.assertTrue(s0.success)
+        self.assertEqual(s0.os_name, "Ubuntu 24.04.1 LTS")
+        self.assertEqual(s0.disk_used_pct, 42)
+        self.assertEqual(s0.mem_used_pct, 61)
+        self.assertEqual(s0.load_avg, "0.15 0.20 0.18")
+        self.assertFalse(s1.success)
+        self.assertIn("timed out", s1.error_message)
+
+    def test_html_report_generation_and_xss_escaping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db = DatabaseStore(tmp_dir / "html.db")
+            db.record_run(
+                RunLogEntry(
+                    alias="web<script>alert(1)</script>",
+                    action="update",
+                    batch_id="b99",
+                    started_at="2026-12-05 20:00:00",
+                    finished_at="2026-12-05 20:00:10",
+                    duration_sec=10.0,
+                    status="upgraded",
+                    success=True,
+                    updates_found=1,
+                    upgraded=True,
+                    packages=["openssl <img src=x onerror=alert(2)>"],
+                    output_log="Updated <b>package</b>\n",
+                )
+            )
+            out_html = tmp_dir / "report.html"
+            count = db.export_logs_html(out_html)
+            self.assertEqual(count, 1)
+            html_text = out_html.read_text(encoding="utf-8")
+            self.assertIn("<!DOCTYPE html>", html_text)
+            self.assertNotIn("<script>alert(1)</script>", html_text)
+            self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_text)
+            self.assertIn("&lt;img src=x onerror=alert(2)&gt;", html_text)
+
+    def test_maintenance_window_logic_and_cli_enforcement(self) -> None:
+        with self.assertRaises(ValueError):
+            is_within_window(MaintenanceWindow(enabled=True, start_hhmm="02:00", end_hhmm="02:00"))
+        with self.assertRaises(ValueError):
+            is_within_window(MaintenanceWindow(enabled=True, days=()))
+
+        # Same-day window (02:00 - 05:00 on SUN)
+        win_day = MaintenanceWindow(enabled=True, start_hhmm="02:00", end_hhmm="05:00", days=("SUN",))
+        sun_0300 = datetime(2026, 12, 6, 3, 0)  # Sunday
+        sun_0600 = datetime(2026, 12, 6, 6, 0)  # Sunday
+        mon_0300 = datetime(2026, 12, 7, 3, 0)  # Monday
+        self.assertTrue(is_within_window(win_day, now=sun_0300)[0])
+        self.assertFalse(is_within_window(win_day, now=sun_0600)[0])
+        self.assertFalse(is_within_window(win_day, now=mon_0300)[0])
+
+        # Overnight window crossing midnight (22:00 - 04:00 starting SAT)
+        win_night = MaintenanceWindow(enabled=True, start_hhmm="22:00", end_hhmm="04:00", days=("SAT",))
+        sat_2300 = datetime(2026, 12, 5, 23, 0)  # Saturday 23:00 -> allowed
+        sun_0200 = datetime(2026, 12, 6, 2, 0)   # Sunday 02:00 (started Saturday) -> allowed
+        sun_2300 = datetime(2026, 12, 6, 23, 0)  # Sunday 23:00 -> blocked
+        self.assertTrue(is_within_window(win_night, now=sat_2300)[0])
+        self.assertTrue(is_within_window(win_night, now=sun_0200)[0])
+        self.assertFalse(is_within_window(win_night, now=sun_2300)[0])
+
+        # CLI enforces maintenance window (exit 3) and supports --ignore-maintenance & --html-report
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_path = tmp_dir / "maint.db"
+            db = DatabaseStore(db_path)
+            db.add_server("web1", "pw", enabled=True)
+            save_maintenance_window(
+                db,
+                MaintenanceWindow(enabled=True, start_hhmm="03:00", end_hhmm="03:05", days=("TUE",)),
+            )
+            loaded = load_maintenance_window(db)
+            self.assertTrue(loaded.enabled)
+            self.assertEqual(loaded.days, ("TUE",))
+
+            with patch("ssh_updater.application.cli.is_within_window", return_value=(False, "Outside window")):
+                buf_skip = io.StringIO()
+                with redirect_stdout(buf_skip):
+                    code_skip = run_cli(["--headless", "--db", str(db_path), "--json"])
+                self.assertEqual(code_skip, 3)
+                self.assertTrue(json.loads(buf_skip.getvalue())["skipped_maintenance"])
+
+            proc_ok = FakePopenProcess(
+                lines=[b"__UPDATES_COUNT__:0\n", b"__NO_UPDATES__\n", b"__NO_REBOOT__\n"],
+                exit_code=0,
+            )
+            html_out = tmp_dir / "cli_report.html"
+            with patch("ssh_updater.application.cli.is_within_window", return_value=(False, "Outside window")):
+                code_override = run_cli(
+                    ["--headless", "--db", str(db_path), "--ignore-maintenance", "--html-report", str(html_out)],
+                    runner=SshAliasRunner(popen_factory=lambda *_a, **_kw: proc_ok),
+                )
+            self.assertEqual(code_override, 0)
+            self.assertTrue(html_out.exists())
 
 
 if __name__ == "__main__":
