@@ -11,6 +11,8 @@ class ServerTarget:
     sudo_password: str = ""
     id: int | None = None
     distro: str = "auto"
+    group_name: str = "General"
+    autoremove: bool = False
     enabled: bool = True
     notes: str = ""
     last_run_at: str = ""

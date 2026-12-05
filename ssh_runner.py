@@ -5,7 +5,7 @@ import sys
 import threading
 from typing import Any, Callable
 
-from distros import build_update_script
+from distros import build_test_connection_script, build_update_script
 from models import ServerRunResult, ServerTarget
 
 SUDO_AUTH_FAILURE_MARKERS = (
@@ -159,6 +159,7 @@ class SshAliasRunner:
         on_stage: Callable[[str], None],
         cancel_event: threading.Event,
         check_only: bool = False,
+        autoremove: bool = False,
     ) -> ServerRunResult:
         """Connect to alias, check/install updates, and check reboot status."""
         alias = target.alias.strip()
@@ -174,7 +175,12 @@ class SshAliasRunner:
                 check_only=check_only,
             )
 
-        remote_script = build_update_script(target.distro, check_only=check_only)
+        effective_autoremove = bool(autoremove or target.autoremove)
+        remote_script = build_update_script(
+            target.distro,
+            check_only=check_only,
+            autoremove=effective_autoremove,
+        )
         remote_cmd = self._wrap_remote_command(
             remote_script,
             target.sudo_password,
@@ -363,3 +369,76 @@ class SshAliasRunner:
             return True, f"Reboot initiated on {alias}."
 
         return False, f"Reboot failed with exit code {exit_code}."
+
+    def test_connection(
+        self,
+        target: ServerTarget,
+        on_output: Callable[[str], None],
+        cancel_event: threading.Event,
+    ) -> tuple[bool, str, str]:
+        """Verify SSH alias connectivity, sudo auth, OS, package manager, and disk free."""
+        alias = target.alias.strip()
+        if not alias:
+            return False, "Empty SSH alias.", ""
+
+        remote_cmd = self._wrap_remote_command(
+            build_test_connection_script(),
+            target.sudo_password,
+            shell_wrap=True,
+        )
+        cmd = self._build_ssh_command(alias, remote_cmd)
+        detected_distro = ""
+        os_name = ""
+        disk_free = ""
+        captured_lines: list[str] = []
+
+        try:
+            proc = self._spawn(cmd, target.sudo_password)
+        except Exception as exc:
+            return False, f"Failed to start ssh: {exc}", ""
+
+        with self._proc_lock:
+            self._active_procs[id(proc)] = proc
+        done_event, watcher = self._start_cancel_watcher(proc, cancel_event)
+        try:
+            if proc.stdout is not None:
+                for raw_line in proc.stdout:
+                    line = (
+                        raw_line.decode("utf-8", errors="replace")
+                        if isinstance(raw_line, (bytes, bytearray))
+                        else str(raw_line)
+                    )
+                    stripped = line.rstrip("\r\n")
+                    if stripped.startswith("__DISTRO__:"):
+                        detected_distro = stripped.split(":", 1)[1].strip()
+                    elif stripped.startswith("__OS__:"):
+                        os_name = stripped.split(":", 1)[1].strip()
+                    elif stripped.startswith("__DISK_FREE__:"):
+                        disk_free = stripped.split(":", 1)[1].strip()
+                    else:
+                        if target.sudo_password and target.sudo_password in line:
+                            line = line.replace(target.sudo_password, "***")
+                        captured_lines.append(line)
+                        on_output(line)
+
+                    if cancel_event.is_set():
+                        self._terminate_proc(proc)
+                        break
+
+            exit_code = proc.wait()
+        finally:
+            with self._proc_lock:
+                self._active_procs.pop(id(proc), None)
+            done_event.set()
+            watcher.join(timeout=0.5)
+
+        if cancel_event.is_set():
+            return False, "Connection test cancelled.", ""
+
+        if exit_code != 0:
+            return False, _classify_error("".join(captured_lines), exit_code), ""
+
+        os_part = os_name or "Linux"
+        distro_part = detected_distro or "unknown"
+        disk_part = disk_free or "?"
+        return True, f"Connected — {os_part} ({distro_part}), {disk_part} free on /, sudo verified.", detected_distro

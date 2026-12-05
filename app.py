@@ -1,7 +1,6 @@
-"""Desktop GUI application with SQLite server storage, auto-loop updates, and run logs."""
+"""Modern desktop GUI application for multi-distro SSH server updates and SQLite logs."""
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import ctypes
 from datetime import datetime
 from pathlib import Path
 import queue
@@ -9,13 +8,55 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from db_store import DatabaseStore
-from distros import get_distro, get_distro_by_label, list_distro_labels
+from dialogs import ImportSshConfigDialog, ManageGroupsDialog, ServerDialog
+from distros import get_distro
 from models import RunLogEntry, ServerRunResult, ServerTarget
-from ssh_config_parser import SshConfigHost, parse_ssh_config_hosts
+from ssh_config_parser import parse_ssh_config_hosts
 from ssh_runner import SshAliasRunner
+from theme import (
+    ACCENT,
+    ACCENT_ERROR,
+    ACCENT_INFO,
+    ACCENT_SUCCESS,
+    ACCENT_WARNING,
+    BG_CANVAS,
+    BG_ERROR,
+    BG_INFO,
+    BG_RAIL,
+    BG_SUCCESS,
+    BG_SURFACE,
+    BG_SURFACE_ALT,
+    BG_TERMINAL,
+    BG_WARNING,
+    BORDER,
+    FG_ERROR,
+    FG_INFO,
+    FG_MUTED,
+    FG_PRIMARY,
+    FG_SECONDARY,
+    FG_SUCCESS,
+    FG_WARNING,
+    FONT_KPI,
+    FONT_MONO,
+    FONT_SECTION,
+    FONT_SMALL,
+    FONT_SMALL_BOLD,
+    FONT_TITLE,
+    FONT_UI,
+    FONT_UI_BOLD,
+    NAV_ACTIVE,
+    apply_dark_titlebar,
+    configure_ttk_styles,
+    enable_dpi_awareness,
+    make_button,
+    make_card,
+)
+
+
+APP_VERSION = "1.1.0"
 
 
 def _resolve_app_dir() -> Path:
@@ -24,47 +65,14 @@ def _resolve_app_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
+def _resource_path(relative_path: str) -> Path:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / relative_path
+
+
 APP_DIR = _resolve_app_dir()
 ENV_PATH = APP_DIR / ".env"
 DB_PATH = APP_DIR / "updater.db"
-
-BG_ROOT = "#0f172a"
-BG_PANEL = "#1e293b"
-BG_TERMINAL = "#020617"
-BG_BUTTON = "#334155"
-BG_BUTTON_HOVER = "#475569"
-BG_ACCENT = "#2563eb"
-BG_ACCENT_HOVER = "#1d4ed8"
-BG_DANGER = "#dc2626"
-BG_DANGER_HOVER = "#b91c1c"
-BG_SUCCESS = "#064e3b"
-BG_WARNING = "#78350f"
-BG_ERROR = "#7f1d1d"
-BG_INFO_BANNER = "#1e3a8a"
-
-BORDER_COLOR = "#334155"
-FG_PRIMARY = "#f8fafc"
-FG_MUTED = "#94a3b8"
-FG_SUCCESS = "#6ee7b7"
-FG_WARNING = "#fcd34d"
-FG_ERROR = "#fca5a5"
-FG_INFO = "#93c5fd"
-
-FONT_UI = ("Segoe UI", 10)
-FONT_UI_BOLD = ("Segoe UI", 10, "bold")
-FONT_TITLE = ("Segoe UI", 13, "bold")
-FONT_SECTION = ("Segoe UI", 11, "bold")
-FONT_MONO = ("Consolas", 10)
-
-
-def _enable_dpi_awareness() -> None:
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
 
 
 def _now_str() -> str:
@@ -77,462 +85,8 @@ def _scrub_secret(text: str, secret: str) -> str:
     return text
 
 
-class ServerDialog(tk.Toplevel):
-    """Modal dialog for adding or editing a server stored in SQLite."""
-
-    def __init__(
-        self,
-        parent: tk.Tk,
-        existing: ServerTarget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self.existing = existing
-        self.result: tuple[str, str | None, bool, str, str] | None = None
-
-        self.title("Edit Server" if existing else "Add Server")
-        self.configure(bg=BG_PANEL)
-        self.resizable(False, False)
-        self.transient(parent)
-        self.grab_set()
-
-        self.var_alias = tk.StringVar(value=existing.alias if existing else "")
-        default_distro_label = get_distro(existing.distro if existing else "auto").label
-        self.var_distro = tk.StringVar(value=default_distro_label)
-        self.var_password = tk.StringVar(value="")
-        self.var_show_pw = tk.BooleanVar(value=False)
-        self.var_clear_pw = tk.BooleanVar(value=False)
-        self.var_enabled = tk.BooleanVar(value=existing.enabled if existing else True)
-        self.var_notes = tk.StringVar(value=existing.notes if existing else "")
-
-        self._build_dialog()
-        self.bind("<Escape>", lambda _e: self.destroy())
-        self.bind("<Return>", lambda _e: self._on_submit())
-
-        self.update_idletasks()
-        px = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
-        py = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_height()) // 2
-        self.geometry(f"+{max(0, px)}+{max(0, py)}")
-        self.entry_alias.focus_set()
-
-    def _make_entry(
-        self,
-        parent: tk.Widget,
-        var: tk.StringVar,
-        show: str = "",
-        width: int = 34,
-    ) -> tk.Entry:
-        return tk.Entry(
-            parent,
-            textvariable=var,
-            show=show,
-            width=width,
-            bg=BG_ROOT,
-            fg=FG_PRIMARY,
-            insertbackground=FG_PRIMARY,
-            disabledbackground="#172033",
-            disabledforeground=FG_MUTED,
-            relief="flat",
-            highlightthickness=1,
-            highlightbackground=BORDER_COLOR,
-            highlightcolor=BG_ACCENT,
-            font=FONT_UI,
-        )
-
-    def _build_dialog(self) -> None:
-        body = tk.Frame(self, bg=BG_PANEL, padx=18, pady=16)
-        body.pack(fill="both", expand=True)
-
-        tk.Label(
-            body,
-            text="SSH Alias (from ~/.ssh/config)",
-            bg=BG_PANEL,
-            fg=FG_MUTED,
-            font=FONT_UI,
-            anchor="w",
-        ).grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
-
-        self.entry_alias = self._make_entry(body, self.var_alias)
-        self.entry_alias.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 10))
-
-        tk.Label(
-            body,
-            text="Linux Distribution",
-            bg=BG_PANEL,
-            fg=FG_MUTED,
-            font=FONT_UI,
-            anchor="w",
-        ).grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 4))
-
-        self.combo_distro = ttk.Combobox(
-            body,
-            textvariable=self.var_distro,
-            values=list_distro_labels(),
-            state="readonly",
-            width=32,
-            font=FONT_UI,
-        )
-        self.combo_distro.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 10))
-
-        pw_label = "Sudo Password"
-        if self.existing is not None:
-            pw_label = "Sudo Password (leave blank to keep existing)"
-        tk.Label(
-            body,
-            text=pw_label,
-            bg=BG_PANEL,
-            fg=FG_MUTED,
-            font=FONT_UI,
-            anchor="w",
-        ).grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 4))
-
-        self.entry_pw = self._make_entry(body, self.var_password, show="•", width=28)
-        self.entry_pw.grid(row=5, column=0, sticky="ew", padx=(0, 8), pady=(0, 6))
-
-        tk.Checkbutton(
-            body,
-            text="Show",
-            variable=self.var_show_pw,
-            command=lambda: self.entry_pw.configure(show="" if self.var_show_pw.get() else "•"),
-            bg=BG_PANEL,
-            fg=FG_MUTED,
-            selectcolor=BG_ROOT,
-            activebackground=BG_PANEL,
-            activeforeground=FG_PRIMARY,
-            font=FONT_UI,
-        ).grid(row=5, column=1, sticky="w", pady=(0, 6))
-
-        next_row = 6
-        if self.existing is not None:
-            tk.Checkbutton(
-                body,
-                text="Clear stored sudo password (use empty / NOPASSWD)",
-                variable=self.var_clear_pw,
-                command=self._sync_clear_pw,
-                bg=BG_PANEL,
-                fg=FG_MUTED,
-                selectcolor=BG_ROOT,
-                activebackground=BG_PANEL,
-                activeforeground=FG_PRIMARY,
-                font=FONT_UI,
-            ).grid(row=next_row, column=0, columnspan=2, sticky="w", pady=(0, 8))
-            next_row += 1
-
-        tk.Label(
-            body,
-            text="Notes (optional)",
-            bg=BG_PANEL,
-            fg=FG_MUTED,
-            font=FONT_UI,
-            anchor="w",
-        ).grid(row=next_row, column=0, columnspan=2, sticky="ew", pady=(2, 4))
-        next_row += 1
-
-        self.entry_notes = self._make_entry(body, self.var_notes)
-        self.entry_notes.grid(row=next_row, column=0, columnspan=2, sticky="ew", pady=(0, 10))
-        next_row += 1
-
-        tk.Checkbutton(
-            body,
-            text="Enabled (include in auto-loop on startup)",
-            variable=self.var_enabled,
-            bg=BG_PANEL,
-            fg=FG_PRIMARY,
-            selectcolor=BG_ROOT,
-            activebackground=BG_PANEL,
-            activeforeground=FG_PRIMARY,
-            font=FONT_UI,
-        ).grid(row=next_row, column=0, columnspan=2, sticky="w", pady=(0, 14))
-        next_row += 1
-
-        btn_bar = tk.Frame(body, bg=BG_PANEL)
-        btn_bar.grid(row=next_row, column=0, columnspan=2, sticky="e")
-
-        tk.Button(
-            btn_bar,
-            text="Cancel",
-            command=self.destroy,
-            bg=BG_BUTTON,
-            fg=FG_PRIMARY,
-            activebackground=BG_BUTTON_HOVER,
-            activeforeground=FG_PRIMARY,
-            relief="flat",
-            padx=14,
-            pady=6,
-            cursor="hand2",
-            font=FONT_UI,
-        ).pack(side="left", padx=(0, 8))
-
-        tk.Button(
-            btn_bar,
-            text="Save Server",
-            command=self._on_submit,
-            bg=BG_ACCENT,
-            fg=FG_PRIMARY,
-            activebackground=BG_ACCENT_HOVER,
-            activeforeground=FG_PRIMARY,
-            relief="flat",
-            padx=14,
-            pady=6,
-            cursor="hand2",
-            font=FONT_UI_BOLD,
-        ).pack(side="left")
-
-    def _sync_clear_pw(self) -> None:
-        if self.var_clear_pw.get():
-            self.var_password.set("")
-            self.entry_pw.configure(state="disabled")
-        else:
-            self.entry_pw.configure(state="normal")
-
-    def _on_submit(self) -> None:
-        alias = self.var_alias.get().strip()
-        if not alias:
-            messagebox.showerror("Validation Error", "SSH Alias is required.", parent=self)
-            return
-
-        if self.existing is None:
-            pw_value: str | None = self.var_password.get()
-        elif self.var_clear_pw.get():
-            pw_value = ""
-        elif self.var_password.get() == "":
-            pw_value = None
-        else:
-            pw_value = self.var_password.get()
-
-        distro_key = get_distro_by_label(self.var_distro.get()).key
-        self.result = (
-            alias,
-            pw_value,
-            bool(self.var_enabled.get()),
-            self.var_notes.get().strip(),
-            distro_key,
-        )
-        self.destroy()
-
-
-class ImportSshConfigDialog(tk.Toplevel):
-    """Modal dialog for importing SSH aliases discovered in ~/.ssh/config."""
-
-    def __init__(
-        self,
-        parent: tk.Tk,
-        discovered: list[SshConfigHost],
-        existing_aliases: set[str],
-    ) -> None:
-        super().__init__(parent)
-        self.discovered = discovered
-        self.existing_aliases = existing_aliases
-        self.result: list[tuple[str, str, str]] | None = None
-
-        self.title("Import from ~/.ssh/config")
-        self.configure(bg=BG_PANEL)
-        self.resizable(True, True)
-        self.minsize(480, 440)
-        self.transient(parent)
-        self.grab_set()
-
-        self.check_vars: list[tuple[str, tk.BooleanVar, bool]] = []
-        self.var_distro = tk.StringVar(value=get_distro("auto").label)
-        self.var_sudo_pw = tk.StringVar(value="")
-        self.var_show_pw = tk.BooleanVar(value=False)
-
-        self._build_dialog()
-        self.bind("<Escape>", lambda _e: self.destroy())
-
-        self.update_idletasks()
-        px = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
-        py = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_height()) // 2
-        self.geometry(f"520x500+{max(0, px)}+{max(0, py)}")
-
-    def _build_dialog(self) -> None:
-        body = tk.Frame(self, bg=BG_PANEL, padx=16, pady=14)
-        body.pack(fill="both", expand=True)
-        body.grid_columnconfigure(0, weight=1)
-        body.grid_rowconfigure(2, weight=1)
-
-        tk.Label(
-            body,
-            text="Select SSH aliases found in ~/.ssh/config:",
-            bg=BG_PANEL,
-            fg=FG_PRIMARY,
-            font=FONT_UI_BOLD,
-            anchor="w",
-        ).grid(row=0, column=0, sticky="ew", pady=(0, 8))
-
-        sel_bar = tk.Frame(body, bg=BG_PANEL)
-        sel_bar.grid(row=1, column=0, sticky="ew", pady=(0, 6))
-
-        tk.Button(
-            sel_bar,
-            text="Select All",
-            command=lambda: self._set_all(True),
-            bg=BG_BUTTON,
-            fg=FG_PRIMARY,
-            activebackground=BG_BUTTON_HOVER,
-            activeforeground=FG_PRIMARY,
-            relief="flat",
-            padx=10,
-            pady=4,
-            cursor="hand2",
-            font=FONT_UI,
-        ).pack(side="left", padx=(0, 6))
-
-        tk.Button(
-            sel_bar,
-            text="Select None",
-            command=lambda: self._set_all(False),
-            bg=BG_BUTTON,
-            fg=FG_PRIMARY,
-            activebackground=BG_BUTTON_HOVER,
-            activeforeground=FG_PRIMARY,
-            relief="flat",
-            padx=10,
-            pady=4,
-            cursor="hand2",
-            font=FONT_UI,
-        ).pack(side="left")
-
-        list_wrap = tk.Frame(body, bg=BG_TERMINAL, highlightthickness=1, highlightbackground=BORDER_COLOR)
-        list_wrap.grid(row=2, column=0, sticky="nsew", pady=(0, 10))
-        list_wrap.grid_rowconfigure(0, weight=1)
-        list_wrap.grid_columnconfigure(0, weight=1)
-
-        canvas = tk.Canvas(list_wrap, bg=BG_TERMINAL, highlightthickness=0, borderwidth=0)
-        canvas.grid(row=0, column=0, sticky="nsew")
-        scroll = tk.Scrollbar(list_wrap, orient="vertical", command=canvas.yview)
-        scroll.grid(row=0, column=1, sticky="ns")
-        canvas.configure(yscrollcommand=scroll.set)
-
-        inner = tk.Frame(canvas, bg=BG_TERMINAL, padx=8, pady=6)
-        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
-        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
-
-        for host in self.discovered:
-            already = host.alias in self.existing_aliases
-            var = tk.BooleanVar(value=not already)
-            detail = f"{host.user + '@' if host.user else ''}{host.hostname}" if host.hostname else ""
-            label = f"{host.alias}  ({detail})" if detail else host.alias
-            if already:
-                label = f"{label}  [already saved]"
-            chk = tk.Checkbutton(
-                inner,
-                text=label,
-                variable=var,
-                state="disabled" if already else "normal",
-                bg=BG_TERMINAL,
-                fg=FG_MUTED if already else FG_PRIMARY,
-                disabledforeground="#64748b",
-                selectcolor=BG_ROOT,
-                activebackground=BG_TERMINAL,
-                activeforeground=FG_PRIMARY,
-                anchor="w",
-                font=FONT_UI,
-            )
-            chk.pack(fill="x", anchor="w", pady=2)
-            self.check_vars.append((host.alias, var, already))
-
-        opts = tk.Frame(body, bg=BG_PANEL)
-        opts.grid(row=3, column=0, sticky="ew", pady=(0, 12))
-        opts.grid_columnconfigure(1, weight=1)
-
-        tk.Label(opts, text="Distribution:", bg=BG_PANEL, fg=FG_MUTED, font=FONT_UI).grid(
-            row=0, column=0, sticky="w", padx=(0, 8), pady=4
-        )
-        ttk.Combobox(
-            opts,
-            textvariable=self.var_distro,
-            values=list_distro_labels(),
-            state="readonly",
-            font=FONT_UI,
-        ).grid(row=0, column=1, columnspan=2, sticky="ew", pady=4)
-
-        tk.Label(opts, text="Shared Sudo Password:", bg=BG_PANEL, fg=FG_MUTED, font=FONT_UI).grid(
-            row=1, column=0, sticky="w", padx=(0, 8), pady=4
-        )
-        self.entry_pw = tk.Entry(
-            opts,
-            textvariable=self.var_sudo_pw,
-            show="•",
-            bg=BG_ROOT,
-            fg=FG_PRIMARY,
-            insertbackground=FG_PRIMARY,
-            relief="flat",
-            highlightthickness=1,
-            highlightbackground=BORDER_COLOR,
-            highlightcolor=BG_ACCENT,
-            font=FONT_UI,
-        )
-        self.entry_pw.grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=4)
-
-        tk.Checkbutton(
-            opts,
-            text="Show",
-            variable=self.var_show_pw,
-            command=lambda: self.entry_pw.configure(show="" if self.var_show_pw.get() else "•"),
-            bg=BG_PANEL,
-            fg=FG_MUTED,
-            selectcolor=BG_ROOT,
-            activebackground=BG_PANEL,
-            activeforeground=FG_PRIMARY,
-            font=FONT_UI,
-        ).grid(row=1, column=2, sticky="w", pady=4)
-
-        btn_bar = tk.Frame(body, bg=BG_PANEL)
-        btn_bar.grid(row=4, column=0, sticky="e")
-
-        tk.Button(
-            btn_bar,
-            text="Cancel",
-            command=self.destroy,
-            bg=BG_BUTTON,
-            fg=FG_PRIMARY,
-            activebackground=BG_BUTTON_HOVER,
-            activeforeground=FG_PRIMARY,
-            relief="flat",
-            padx=14,
-            pady=6,
-            cursor="hand2",
-            font=FONT_UI,
-        ).pack(side="left", padx=(0, 8))
-
-        tk.Button(
-            btn_bar,
-            text="Import Selected",
-            command=self._on_import,
-            bg=BG_ACCENT,
-            fg=FG_PRIMARY,
-            activebackground=BG_ACCENT_HOVER,
-            activeforeground=FG_PRIMARY,
-            relief="flat",
-            padx=14,
-            pady=6,
-            cursor="hand2",
-            font=FONT_UI_BOLD,
-        ).pack(side="left")
-
-    def _set_all(self, value: bool) -> None:
-        for _alias, var, already in self.check_vars:
-            if not already:
-                var.set(value)
-
-    def _on_import(self) -> None:
-        distro_key = get_distro_by_label(self.var_distro.get()).key
-        sudo_pw = self.var_sudo_pw.get()
-        selected = [
-            (alias, sudo_pw, distro_key)
-            for alias, var, already in self.check_vars
-            if not already and var.get()
-        ]
-        if not selected:
-            messagebox.showinfo("No Servers Selected", "Select at least one new alias to import.", parent=self)
-            return
-        self.result = selected
-        self.destroy()
-
-
 class SshUpdaterApp:
-    """Main Tkinter controller for SQLite-backed multi-server SSH updates and logs."""
+    """Main Tkinter controller for v1.1.0 modern SSH Server Updater."""
 
     def __init__(
         self,
@@ -555,14 +109,23 @@ class SshUpdaterApp:
         self.cancel_event = threading.Event()
         self.worker_thread: threading.Thread | None = None
         self.is_running = False
+        self.active_workers = 1
+        self.active_view = "dashboard"
         self._after_id: str | None = None
 
+        self.var_group_filter = tk.StringVar(value="All Groups")
         self.var_history_filter = tk.StringVar(value="All")
         self.var_parallel = tk.StringVar(value="3")
-        self.active_workers = 1
+
+        self.kpi_vars = {
+            "total": tk.StringVar(value="0"),
+            "uptodate": tk.StringVar(value="0"),
+            "reboot": tk.StringVar(value="0"),
+            "failed": tk.StringVar(value="0"),
+        }
 
         self._configure_window()
-        self._build_ui()
+        self._build_layout()
 
         imported = self.db.import_from_env_if_empty(self.env_path)
         self._reload_servers_table()
@@ -574,319 +137,382 @@ class SshUpdaterApp:
                 "info",
             )
 
+        self._switch_view("dashboard")
         self._poll_queue()
 
         if auto_start and any(s.enabled for s in self.servers):
             self.root.after(250, self._on_run_all)
 
     def _configure_window(self) -> None:
-        self.root.title("SSH Server Updater")
-        self.root.geometry("1080x740")
-        self.root.minsize(900, 600)
-        self.root.configure(bg=BG_ROOT)
+        self.root.title(f"SSH Server Updater  v{APP_VERSION}")
+        self.root.geometry("1180x760")
+        self.root.minsize(960, 640)
+        self.root.configure(bg=BG_CANVAS)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        style = ttk.Style(self.root)
-        try:
-            style.theme_use("clam")
-        except Exception:
-            pass
+        icon_file = _resource_path("assets/app.ico")
+        if icon_file.exists():
+            try:
+                self.root.iconbitmap(str(icon_file))
+            except Exception:
+                pass
 
-        style.configure("Dark.TNotebook", background=BG_ROOT, borderwidth=0)
-        style.configure(
-            "Dark.TNotebook.Tab",
-            background=BG_BUTTON,
-            foreground=FG_MUTED,
-            padding=(14, 6),
-            font=FONT_UI_BOLD,
-        )
-        style.map(
-            "Dark.TNotebook.Tab",
-            background=[("selected", BG_PANEL)],
-            foreground=[("selected", FG_PRIMARY)],
-        )
+        configure_ttk_styles(self.root)
+        apply_dark_titlebar(self.root)
 
-        style.configure(
-            "Dark.Treeview",
-            background=BG_TERMINAL,
-            fieldbackground=BG_TERMINAL,
-            foreground="#e2e8f0",
-            bordercolor=BORDER_COLOR,
-            rowheight=28,
-            font=FONT_UI,
-        )
-        style.configure(
-            "Dark.Treeview.Heading",
-            background="#334155",
-            foreground=FG_PRIMARY,
-            relief="flat",
-            font=FONT_UI_BOLD,
-        )
-        style.map(
-            "Dark.Treeview",
-            background=[("selected", "#1d4ed8")],
-            foreground=[("selected", FG_PRIMARY)],
-        )
+    def _build_layout(self) -> None:
+        shell = tk.Frame(self.root, bg=BG_CANVAS)
+        shell.pack(fill="both", expand=True)
+        shell.grid_columnconfigure(0, weight=0, minsize=196)
+        shell.grid_columnconfigure(1, weight=1)
+        shell.grid_rowconfigure(0, weight=1)
 
-    def _make_button(
-        self,
-        parent: tk.Widget,
-        text: str,
-        command,
-        bg: str = BG_BUTTON,
-        hover_bg: str = BG_BUTTON_HOVER,
-        padx: int = 12,
-        pady: int = 6,
-    ) -> tk.Button:
-        return tk.Button(
+        self._build_sidebar(shell)
+        self._build_main_area(shell)
+
+    def _build_sidebar(self, parent: tk.Widget) -> None:
+        rail = tk.Frame(
             parent,
-            text=text,
-            command=command,
-            bg=bg,
-            fg=FG_PRIMARY,
-            activebackground=hover_bg,
-            activeforeground=FG_PRIMARY,
-            disabledforeground="#64748b",
-            relief="flat",
-            bd=0,
-            padx=padx,
-            pady=pady,
-            cursor="hand2",
-            font=FONT_UI_BOLD if bg in (BG_ACCENT, BG_DANGER) else FONT_UI,
-        )
-
-    def _build_ui(self) -> None:
-        container = tk.Frame(self.root, bg=BG_ROOT, padx=14, pady=14)
-        container.pack(fill="both", expand=True)
-        container.grid_columnconfigure(0, weight=1)
-        container.grid_rowconfigure(1, weight=1)
-
-        # Top Header & Action Bar
-        top_card = tk.Frame(
-            container,
-            bg=BG_PANEL,
+            bg=BG_RAIL,
             padx=14,
-            pady=12,
+            pady=18,
             highlightthickness=1,
-            highlightbackground=BORDER_COLOR,
+            highlightbackground=BORDER,
         )
-        top_card.grid(row=0, column=0, sticky="ew", pady=(0, 10))
-        top_card.grid_columnconfigure(0, weight=1)
+        rail.grid(row=0, column=0, sticky="nsew")
+        rail.grid_rowconfigure(4, weight=1)
+        rail.grid_columnconfigure(0, weight=1)
 
-        header_row = tk.Frame(top_card, bg=BG_PANEL)
-        header_row.grid(row=0, column=0, sticky="ew")
+        # Brand Header
+        brand = tk.Frame(rail, bg=BG_RAIL)
+        brand.grid(row=0, column=0, sticky="ew", pady=(0, 20))
 
         tk.Label(
-            header_row,
-            text="SSH Server Updater",
-            bg=BG_PANEL,
+            brand,
+            text="SSH Updater",
+            bg=BG_RAIL,
             fg=FG_PRIMARY,
             font=FONT_TITLE,
             anchor="w",
+        ).pack(anchor="w")
+
+        badge_row = tk.Frame(brand, bg=BG_RAIL)
+        badge_row.pack(anchor="w", pady=(4, 0))
+        tk.Label(
+            badge_row,
+            text=f"v{APP_VERSION}",
+            bg=BG_INFO,
+            fg=FG_INFO,
+            font=FONT_SMALL_BOLD,
+            padx=7,
+            pady=1,
         ).pack(side="left")
 
+        # Navigation Buttons
         tk.Label(
-            header_row,
-            text=f"SQLite DB: {self.db_path}",
-            bg=BG_PANEL,
+            rail,
+            text="WORKSPACE",
+            bg=BG_RAIL,
             fg=FG_MUTED,
-            font=FONT_MONO,
-            anchor="e",
-        ).pack(side="right")
+            font=FONT_SMALL_BOLD,
+            anchor="w",
+        ).grid(row=1, column=0, sticky="ew", pady=(0, 6))
 
-        btn_row1 = tk.Frame(top_card, bg=BG_PANEL)
-        btn_row1.grid(row=1, column=0, sticky="ew", pady=(10, 0))
-
-        self.btn_run = self._make_button(
-            btn_row1,
-            "Run All",
-            self._on_run_all,
-            bg=BG_ACCENT,
-            hover_bg=BG_ACCENT_HOVER,
-            padx=14,
-            pady=6,
+        self.btn_nav_dash = make_button(
+            rail,
+            "  Dashboard",
+            lambda: self._switch_view("dashboard"),
+            variant="nav",
+            padx=10,
+            pady=9,
+            anchor="w",
         )
-        self.btn_run.pack(side="left", padx=(0, 6))
+        self.btn_nav_dash.grid(row=2, column=0, sticky="ew", pady=(0, 6))
 
-        self.btn_check_only = self._make_button(
-            btn_row1,
-            "Check Only",
-            self._on_check_only,
+        self.btn_nav_hist = make_button(
+            rail,
+            "  Logs History",
+            lambda: self._switch_view("history"),
+            variant="nav",
+            padx=10,
+            pady=9,
+            anchor="w",
+        )
+        self.btn_nav_hist.grid(row=3, column=0, sticky="ew")
+
+        # Bottom Settings Card
+        footer = tk.Frame(
+            rail,
+            bg=BG_SURFACE,
             padx=12,
-            pady=6,
+            pady=12,
+            highlightthickness=1,
+            highlightbackground=BORDER,
         )
-        self.btn_check_only.pack(side="left", padx=(0, 6))
+        footer.grid(row=5, column=0, sticky="ew")
+        footer.grid_columnconfigure(0, weight=1)
 
-        self.btn_run_selected = self._make_button(
-            btn_row1,
-            "Run Selected",
-            self._on_run_selected,
-            padx=12,
-            pady=6,
-        )
-        self.btn_run_selected.configure(state="disabled")
-        self.btn_run_selected.pack(side="left", padx=(0, 6))
+        tk.Label(
+            footer,
+            text="Parallel Workers",
+            bg=BG_SURFACE,
+            fg=FG_MUTED,
+            font=FONT_SMALL_BOLD,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="ew", pady=(0, 6))
 
-        self.btn_stop = self._make_button(btn_row1, "Stop", self._on_stop, padx=12, pady=6)
-        self.btn_stop.configure(state="disabled")
-        self.btn_stop.pack(side="left", padx=(0, 14))
-
-        tk.Label(btn_row1, text="Parallel:", bg=BG_PANEL, fg=FG_MUTED, font=FONT_UI).pack(
-            side="left", padx=(0, 6)
-        )
         self.combo_parallel = ttk.Combobox(
-            btn_row1,
+            footer,
             textvariable=self.var_parallel,
             values=("1", "2", "3", "5"),
             state="readonly",
-            width=4,
-            font=FONT_UI,
+            style="Modern.TCombobox",
         )
-        self.combo_parallel.pack(side="left")
+        self.combo_parallel.grid(row=1, column=0, sticky="ew", pady=(0, 10))
 
-        self.btn_clear = self._make_button(btn_row1, "Clear Log", self._on_clear_log, padx=12, pady=6)
-        self.btn_clear.pack(side="right")
+        tk.Label(
+            footer,
+            text=f"DB: {self.db_path.name}",
+            bg=BG_SURFACE,
+            fg=FG_MUTED,
+            font=FONT_MONO,
+            anchor="w",
+        ).grid(row=2, column=0, sticky="ew")
 
-        btn_row2 = tk.Frame(top_card, bg=BG_PANEL)
-        btn_row2.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+    def _build_main_area(self, parent: tk.Widget) -> None:
+        main = tk.Frame(parent, bg=BG_CANVAS, padx=16, pady=16)
+        main.grid(row=0, column=1, sticky="nsew")
+        main.grid_columnconfigure(0, weight=1)
+        main.grid_rowconfigure(2, weight=1)
 
-        self.btn_import_ssh = self._make_button(
-            btn_row2, "Import SSH Config", self._on_import_ssh_config, padx=12, pady=6
+        # KPI Cards Row
+        kpi_row = tk.Frame(main, bg=BG_CANVAS)
+        kpi_row.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        kpi_row.grid_columnconfigure((0, 1, 2, 3), weight=1)
+
+        kpi_specs = [
+            ("total", "Total Servers", FG_PRIMARY),
+            ("uptodate", "Up to Date", FG_SUCCESS),
+            ("reboot", "Needs Reboot", FG_WARNING),
+            ("failed", "Failed", FG_ERROR),
+        ]
+        for idx, (key, title, color) in enumerate(kpi_specs):
+            pad_right = 0 if idx == 3 else 10
+            card = make_card(kpi_row, padx=14, pady=10, bg=BG_SURFACE)
+            card.grid(row=0, column=idx, sticky="ew", padx=(0, pad_right))
+            tk.Label(card, text=title, bg=BG_SURFACE, fg=FG_MUTED, font=FONT_SMALL, anchor="w").pack(
+                anchor="w"
+            )
+            tk.Label(
+                card,
+                textvariable=self.kpi_vars[key],
+                bg=BG_SURFACE,
+                fg=color,
+                font=FONT_KPI,
+                anchor="w",
+            ).pack(anchor="w", pady=(2, 0))
+
+        # Status Banner with 4px Left Accent Bar
+        self.banner_card = tk.Frame(
+            main,
+            bg=BG_SURFACE,
+            highlightthickness=1,
+            highlightbackground=BORDER,
+        )
+        self.banner_card.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+        self.banner_card.grid_columnconfigure(1, weight=1)
+
+        self.banner_strip = tk.Frame(self.banner_card, bg=ACCENT_INFO, width=4)
+        self.banner_strip.grid(row=0, column=0, sticky="ns")
+
+        self.status_banner = tk.Label(
+            self.banner_card,
+            text="Ready",
+            bg=BG_SURFACE,
+            fg=FG_SECONDARY,
+            font=FONT_UI_BOLD,
+            anchor="w",
+            padx=14,
+            pady=9,
+            justify="left",
+            wraplength=880,
+        )
+        self.status_banner.grid(row=0, column=1, sticky="ew")
+
+        # View Host
+        self.view_host = tk.Frame(main, bg=BG_CANVAS)
+        self.view_host.grid(row=2, column=0, sticky="nsew")
+        self.view_host.grid_rowconfigure(0, weight=1)
+        self.view_host.grid_columnconfigure(0, weight=1)
+
+        self.view_dashboard = tk.Frame(self.view_host, bg=BG_CANVAS)
+        self.view_dashboard.grid(row=0, column=0, sticky="nsew")
+        self._build_dashboard_view(self.view_dashboard)
+
+        self.view_history = tk.Frame(self.view_host, bg=BG_CANVAS)
+        self.view_history.grid(row=0, column=0, sticky="nsew")
+        self._build_history_view(self.view_history)
+
+    def _build_dashboard_view(self, parent: tk.Frame) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(1, weight=1)
+
+        # Toolbar Card
+        toolbar = make_card(parent, padx=14, pady=10, bg=BG_SURFACE)
+        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        toolbar.grid_columnconfigure(0, weight=1)
+
+        row1 = tk.Frame(toolbar, bg=BG_SURFACE)
+        row1.grid(row=0, column=0, sticky="ew")
+
+        self.btn_run = make_button(row1, "Run All", self._on_run_all, variant="primary", padx=14, pady=6)
+        self.btn_run.pack(side="left", padx=(0, 6))
+
+        self.btn_check_only = make_button(row1, "Check Only", self._on_check_only, padx=12, pady=6)
+        self.btn_check_only.pack(side="left", padx=(0, 6))
+
+        self.btn_run_selected = make_button(row1, "Run Selected", self._on_run_selected, padx=12, pady=6)
+        self.btn_run_selected.configure(state="disabled")
+        self.btn_run_selected.pack(side="left", padx=(0, 6))
+
+        self.btn_test_conn = make_button(row1, "Test Connection", self._on_test_connection, padx=12, pady=6)
+        self.btn_test_conn.configure(state="disabled")
+        self.btn_test_conn.pack(side="left", padx=(0, 6))
+
+        self.btn_stop = make_button(row1, "Stop", self._on_stop, padx=12, pady=6)
+        self.btn_stop.configure(state="disabled")
+        self.btn_stop.pack(side="left")
+
+        group_box = tk.Frame(row1, bg=BG_SURFACE)
+        group_box.pack(side="right")
+        tk.Label(group_box, text="Group:", bg=BG_SURFACE, fg=FG_MUTED, font=FONT_SMALL).pack(
+            side="left", padx=(0, 6)
+        )
+        self.combo_group_filter = ttk.Combobox(
+            group_box,
+            textvariable=self.var_group_filter,
+            values=["All Groups"],
+            state="readonly",
+            style="Modern.TCombobox",
+            width=16,
+        )
+        self.combo_group_filter.pack(side="left", padx=(0, 6))
+        self.combo_group_filter.bind("<<ComboboxSelected>>", lambda _e: self._on_group_filter_changed())
+
+        self.btn_manage_groups = make_button(
+            group_box, "Groups", self._on_manage_groups, padx=10, pady=5
+        )
+        self.btn_manage_groups.pack(side="left")
+
+        row2 = tk.Frame(toolbar, bg=BG_SURFACE)
+        row2.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+
+        self.btn_add = make_button(row2, "+ Add Server", self._on_add_server, padx=12, pady=5)
+        self.btn_add.pack(side="left", padx=(0, 6))
+
+        self.btn_import_ssh = make_button(
+            row2, "Import SSH Config", self._on_import_ssh_config, padx=12, pady=5
         )
         self.btn_import_ssh.pack(side="left", padx=(0, 6))
 
-        self.btn_add = self._make_button(btn_row2, "Add Server", self._on_add_server, padx=12, pady=6)
-        self.btn_add.pack(side="left", padx=(0, 6))
-
-        self.btn_edit = self._make_button(btn_row2, "Edit Server", self._on_edit_server, padx=12, pady=6)
+        self.btn_edit = make_button(row2, "Edit", self._on_edit_server, padx=12, pady=5)
+        self.btn_edit.configure(state="disabled")
         self.btn_edit.pack(side="left", padx=(0, 6))
 
-        self.btn_delete = self._make_button(btn_row2, "Delete Server", self._on_delete_server, padx=12, pady=6)
+        self.btn_delete = make_button(row2, "Delete", self._on_delete_server, padx=12, pady=5)
+        self.btn_delete.configure(state="disabled")
         self.btn_delete.pack(side="left")
 
-        self.btn_reboot = self._make_button(
-            btn_row2,
-            "Reboot Selected",
-            self._on_reboot_selected,
-            bg=BG_DANGER,
-            hover_bg=BG_DANGER_HOVER,
-            padx=12,
-            pady=6,
+        self.btn_reboot = make_button(
+            row2, "Reboot Selected", self._on_reboot_selected, variant="danger", padx=12, pady=5
         )
         self.btn_reboot.configure(state="disabled")
         self.btn_reboot.pack(side="right")
 
-        self.status_banner = tk.Label(
-            top_card,
-            text="Ready",
-            bg=BG_ROOT,
-            fg=FG_MUTED,
-            font=FONT_UI_BOLD,
-            anchor="w",
-            padx=12,
-            pady=8,
-            justify="left",
-            wraplength=980,
+        # Resizable Paned Split (Servers Table + Live Terminal)
+        paned = tk.PanedWindow(
+            parent,
+            orient="vertical",
+            bg=BG_CANVAS,
+            sashwidth=7,
+            sashrelief="flat",
+            bd=0,
         )
-        self.status_banner.grid(row=3, column=0, sticky="ew", pady=(10, 0))
+        paned.grid(row=1, column=0, sticky="nsew")
 
-        # Tabbed Workspace
-        self.notebook = ttk.Notebook(container, style="Dark.TNotebook")
-        self.notebook.grid(row=1, column=0, sticky="nsew")
-
-        self._build_live_tab()
-        self._build_history_tab()
-
-    def _build_live_tab(self) -> None:
-        tab = tk.Frame(self.notebook, bg=BG_ROOT, pady=8)
-        tab.grid_columnconfigure(0, weight=1)
-        tab.grid_rowconfigure(0, weight=2)
-        tab.grid_rowconfigure(1, weight=3)
-        self.notebook.add(tab, text="Servers & Live Run")
-
-        # Servers Table
-        table_card = tk.Frame(
-            tab,
-            bg=BG_PANEL,
-            padx=12,
-            pady=10,
-            highlightthickness=1,
-            highlightbackground=BORDER_COLOR,
-        )
-        table_card.grid(row=0, column=0, sticky="nsew", pady=(0, 10))
+        # Top Pane: Servers Table
+        table_card = make_card(paned, padx=12, pady=10, bg=BG_SURFACE)
         table_card.grid_rowconfigure(1, weight=1)
         table_card.grid_columnconfigure(0, weight=1)
 
         tk.Label(
             table_card,
-            text="Configured Servers (SQLite)",
-            bg=BG_PANEL,
+            text="Configured Servers",
+            bg=BG_SURFACE,
             fg=FG_PRIMARY,
             font=FONT_SECTION,
             anchor="w",
         ).grid(row=0, column=0, sticky="ew", pady=(0, 6))
 
-        tree_wrap = tk.Frame(table_card, bg=BG_TERMINAL, highlightthickness=1, highlightbackground=BORDER_COLOR)
+        tree_wrap = tk.Frame(table_card, bg=BG_TERMINAL, highlightthickness=1, highlightbackground=BORDER)
         tree_wrap.grid(row=1, column=0, sticky="nsew")
         tree_wrap.grid_rowconfigure(0, weight=1)
         tree_wrap.grid_columnconfigure(0, weight=1)
 
-        cols = ("alias", "distro", "enabled", "status", "updates", "reboot", "last_run")
+        cols = ("alias", "group", "distro", "enabled", "status", "updates", "reboot", "last_run")
         self.tree = ttk.Treeview(
             tree_wrap,
             columns=cols,
             show="headings",
-            style="Dark.Treeview",
+            style="Modern.Treeview",
             selectmode="browse",
         )
-        self.tree.heading("alias", text="Alias", anchor="w")
-        self.tree.heading("distro", text="Distro", anchor="w")
-        self.tree.heading("enabled", text="Enabled", anchor="center")
-        self.tree.heading("status", text="Status", anchor="w")
-        self.tree.heading("updates", text="Updates", anchor="w")
-        self.tree.heading("reboot", text="Reboot Required", anchor="w")
-        self.tree.heading("last_run", text="Last Run", anchor="w")
-
-        self.tree.column("alias", width=140, minwidth=100, stretch=False)
-        self.tree.column("distro", width=115, minwidth=90, stretch=False)
-        self.tree.column("enabled", width=70, minwidth=60, anchor="center", stretch=False)
-        self.tree.column("status", width=215, minwidth=150, stretch=True)
-        self.tree.column("updates", width=120, minwidth=95, stretch=False)
-        self.tree.column("reboot", width=215, minwidth=150, stretch=True)
-        self.tree.column("last_run", width=150, minwidth=125, stretch=False)
+        headings = [
+            ("alias", "Alias", 130, 95, "w", False),
+            ("group", "Group", 100, 75, "w", False),
+            ("distro", "Distro", 105, 85, "w", False),
+            ("enabled", "Auto", 55, 50, "center", False),
+            ("status", "Status", 205, 140, "w", True),
+            ("updates", "Updates", 105, 85, "w", False),
+            ("reboot", "Reboot Required", 185, 130, "w", True),
+            ("last_run", "Last Run", 140, 120, "w", False),
+        ]
+        for col_id, text, width, minw, anchor, stretch in headings:
+            self.tree.heading(col_id, text=text, anchor=anchor)
+            self.tree.column(col_id, width=width, minwidth=minw, anchor=anchor, stretch=stretch)
 
         self._configure_tree_tags(self.tree)
         self.tree.grid(row=0, column=0, sticky="nsew")
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self._refresh_buttons())
         self.tree.bind("<Double-1>", lambda _e: self._on_edit_server())
 
-        tree_scroll = tk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview)
+        tree_scroll = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview, style="Vertical.TScrollbar")
         tree_scroll.grid(row=0, column=1, sticky="ns")
         self.tree.configure(yscrollcommand=tree_scroll.set)
 
-        # Live Output Terminal
-        term_card = tk.Frame(
-            tab,
-            bg=BG_PANEL,
-            padx=12,
-            pady=10,
-            highlightthickness=1,
-            highlightbackground=BORDER_COLOR,
-        )
-        term_card.grid(row=1, column=0, sticky="nsew")
+        # Bottom Pane: Live Terminal
+        term_card = make_card(paned, padx=12, pady=10, bg=BG_SURFACE)
         term_card.grid_rowconfigure(1, weight=1)
         term_card.grid_columnconfigure(0, weight=1)
 
-        tk.Label(
-            term_card,
-            text="Live Output",
-            bg=BG_PANEL,
-            fg=FG_PRIMARY,
-            font=FONT_SECTION,
-            anchor="w",
-        ).grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        term_hdr = tk.Frame(term_card, bg=BG_SURFACE)
+        term_hdr.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        tk.Label(term_hdr, text="Live Output", bg=BG_SURFACE, fg=FG_PRIMARY, font=FONT_SECTION).pack(
+            side="left"
+        )
+        make_button(term_hdr, "Clear", self._on_clear_log, variant="ghost", padx=10, pady=3).pack(
+            side="right"
+        )
+        make_button(
+            term_hdr,
+            "Copy",
+            lambda: self._copy_text_widget(self.log_text),
+            variant="ghost",
+            padx=10,
+            pady=3,
+        ).pack(side="right", padx=(0, 6))
 
-        term_wrap = tk.Frame(term_card, bg=BG_TERMINAL, highlightthickness=1, highlightbackground=BORDER_COLOR)
+        term_wrap = tk.Frame(term_card, bg=BG_TERMINAL, highlightthickness=1, highlightbackground=BORDER)
         term_wrap.grid(row=1, column=0, sticky="nsew")
         term_wrap.grid_rowconfigure(0, weight=1)
         term_wrap.grid_columnconfigure(0, weight=1)
@@ -905,7 +531,9 @@ class SshUpdaterApp:
         )
         self.log_text.grid(row=0, column=0, sticky="nsew")
 
-        term_scroll = tk.Scrollbar(term_wrap, orient="vertical", command=self.log_text.yview)
+        term_scroll = ttk.Scrollbar(
+            term_wrap, orient="vertical", command=self.log_text.yview, style="Vertical.TScrollbar"
+        )
         term_scroll.grid(row=0, column=1, sticky="ns")
         self.log_text.configure(yscrollcommand=term_scroll.set)
 
@@ -915,55 +543,58 @@ class SshUpdaterApp:
         self.log_text.tag_configure("error", foreground=FG_ERROR)
         self.log_text.tag_configure("normal", foreground="#e2e8f0")
 
-    def _build_history_tab(self) -> None:
-        tab = tk.Frame(self.notebook, bg=BG_ROOT, pady=8)
-        tab.grid_columnconfigure(0, weight=1)
-        tab.grid_rowconfigure(1, weight=2)
-        tab.grid_rowconfigure(2, weight=3)
-        self.notebook.add(tab, text="Logs History")
+        paned.add(table_card, minsize=180, stretch="always")
+        paned.add(term_card, minsize=160, stretch="always")
 
-        # Filter Bar
-        filter_bar = tk.Frame(
-            tab,
-            bg=BG_PANEL,
-            padx=12,
-            pady=8,
-            highlightthickness=1,
-            highlightbackground=BORDER_COLOR,
-        )
-        filter_bar.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+    def _build_history_view(self, parent: tk.Frame) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(1, weight=1)
 
-        tk.Label(filter_bar, text="Server:", bg=BG_PANEL, fg=FG_MUTED, font=FONT_UI).pack(
+        bar = make_card(parent, padx=14, pady=10, bg=BG_SURFACE)
+        bar.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+
+        tk.Label(bar, text="Server:", bg=BG_SURFACE, fg=FG_MUTED, font=FONT_SMALL).pack(
             side="left", padx=(0, 8)
         )
         self.combo_history_filter = ttk.Combobox(
-            filter_bar,
+            bar,
             textvariable=self.var_history_filter,
             state="readonly",
-            width=26,
+            style="Modern.TCombobox",
+            width=22,
             values=["All"],
         )
-        self.combo_history_filter.pack(side="left", padx=(0, 10))
+        self.combo_history_filter.pack(side="left", padx=(0, 8))
         self.combo_history_filter.bind("<<ComboboxSelected>>", lambda _e: self._refresh_history_tab())
 
-        self._make_button(filter_bar, "Refresh", self._refresh_history_tab, padx=12, pady=4).pack(
+        make_button(bar, "Refresh", self._refresh_history_tab, padx=12, pady=5).pack(
+            side="left", padx=(0, 14)
+        )
+        make_button(bar, "Export CSV", lambda: self._on_export_logs("csv"), padx=12, pady=5).pack(
+            side="left", padx=(0, 6)
+        )
+        make_button(bar, "Export TXT", lambda: self._on_export_logs("txt"), padx=12, pady=5).pack(
             side="left"
         )
-
-        # History Treeview
-        hist_card = tk.Frame(
-            tab,
-            bg=BG_PANEL,
-            padx=12,
-            pady=10,
-            highlightthickness=1,
-            highlightbackground=BORDER_COLOR,
+        make_button(bar, "Clean Old Logs...", self._on_clean_old_logs, padx=12, pady=5).pack(
+            side="right"
         )
-        hist_card.grid(row=1, column=0, sticky="nsew", pady=(0, 10))
+
+        paned = tk.PanedWindow(
+            parent,
+            orient="vertical",
+            bg=BG_CANVAS,
+            sashwidth=7,
+            sashrelief="flat",
+            bd=0,
+        )
+        paned.grid(row=1, column=0, sticky="nsew")
+
+        hist_card = make_card(paned, padx=12, pady=10, bg=BG_SURFACE)
         hist_card.grid_rowconfigure(0, weight=1)
         hist_card.grid_columnconfigure(0, weight=1)
 
-        hist_wrap = tk.Frame(hist_card, bg=BG_TERMINAL, highlightthickness=1, highlightbackground=BORDER_COLOR)
+        hist_wrap = tk.Frame(hist_card, bg=BG_TERMINAL, highlightthickness=1, highlightbackground=BORDER)
         hist_wrap.grid(row=0, column=0, sticky="nsew")
         hist_wrap.grid_rowconfigure(0, weight=1)
         hist_wrap.grid_columnconfigure(0, weight=1)
@@ -973,56 +604,51 @@ class SshUpdaterApp:
             hist_wrap,
             columns=hcols,
             show="headings",
-            style="Dark.Treeview",
+            style="Modern.Treeview",
             selectmode="browse",
         )
-        self.history_tree.heading("time", text="Time", anchor="w")
-        self.history_tree.heading("alias", text="Alias", anchor="w")
-        self.history_tree.heading("action", text="Action", anchor="center")
-        self.history_tree.heading("status", text="Status", anchor="w")
-        self.history_tree.heading("updates", text="Updates", anchor="w")
-        self.history_tree.heading("reboot", text="Reboot", anchor="w")
-        self.history_tree.heading("duration", text="Duration", anchor="e")
-
-        self.history_tree.column("time", width=155, minwidth=130, stretch=False)
-        self.history_tree.column("alias", width=150, minwidth=100, stretch=False)
-        self.history_tree.column("action", width=85, minwidth=70, anchor="center", stretch=False)
-        self.history_tree.column("status", width=190, minwidth=130, stretch=True)
-        self.history_tree.column("updates", width=105, minwidth=80, stretch=False)
-        self.history_tree.column("reboot", width=210, minwidth=120, stretch=True)
-        self.history_tree.column("duration", width=85, minwidth=70, anchor="e", stretch=False)
+        hheadings = [
+            ("time", "Time", 150, 130, "w", False),
+            ("alias", "Alias", 145, 100, "w", False),
+            ("action", "Action", 80, 70, "center", False),
+            ("status", "Status", 185, 130, "w", True),
+            ("updates", "Updates", 95, 75, "w", False),
+            ("reboot", "Reboot", 200, 120, "w", True),
+            ("duration", "Duration", 85, 70, "e", False),
+        ]
+        for col_id, text, width, minw, anchor, stretch in hheadings:
+            self.history_tree.heading(col_id, text=text, anchor=anchor)
+            self.history_tree.column(col_id, width=width, minwidth=minw, anchor=anchor, stretch=stretch)
 
         self._configure_tree_tags(self.history_tree)
         self.history_tree.grid(row=0, column=0, sticky="nsew")
         self.history_tree.bind("<<TreeviewSelect>>", self._on_select_history_row)
 
-        hscroll = tk.Scrollbar(hist_wrap, orient="vertical", command=self.history_tree.yview)
+        hscroll = ttk.Scrollbar(
+            hist_wrap, orient="vertical", command=self.history_tree.yview, style="Vertical.TScrollbar"
+        )
         hscroll.grid(row=0, column=1, sticky="ns")
         self.history_tree.configure(yscrollcommand=hscroll.set)
 
-        # Saved Log Detail Viewer
-        detail_card = tk.Frame(
-            tab,
-            bg=BG_PANEL,
-            padx=12,
-            pady=10,
-            highlightthickness=1,
-            highlightbackground=BORDER_COLOR,
-        )
-        detail_card.grid(row=2, column=0, sticky="nsew")
+        detail_card = make_card(paned, padx=12, pady=10, bg=BG_SURFACE)
         detail_card.grid_rowconfigure(1, weight=1)
         detail_card.grid_columnconfigure(0, weight=1)
 
-        tk.Label(
-            detail_card,
-            text="Saved Run Log Detail",
-            bg=BG_PANEL,
-            fg=FG_PRIMARY,
-            font=FONT_SECTION,
-            anchor="w",
-        ).grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        dhdr = tk.Frame(detail_card, bg=BG_SURFACE)
+        dhdr.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        tk.Label(dhdr, text="Saved Run Log Detail", bg=BG_SURFACE, fg=FG_PRIMARY, font=FONT_SECTION).pack(
+            side="left"
+        )
+        make_button(
+            dhdr,
+            "Copy",
+            lambda: self._copy_text_widget(self.history_detail_text),
+            variant="ghost",
+            padx=10,
+            pady=3,
+        ).pack(side="right")
 
-        detail_wrap = tk.Frame(detail_card, bg=BG_TERMINAL, highlightthickness=1, highlightbackground=BORDER_COLOR)
+        detail_wrap = tk.Frame(detail_card, bg=BG_TERMINAL, highlightthickness=1, highlightbackground=BORDER)
         detail_wrap.grid(row=1, column=0, sticky="nsew")
         detail_wrap.grid_rowconfigure(0, weight=1)
         detail_wrap.grid_columnconfigure(0, weight=1)
@@ -1041,9 +667,17 @@ class SshUpdaterApp:
         )
         self.history_detail_text.grid(row=0, column=0, sticky="nsew")
 
-        dscroll = tk.Scrollbar(detail_wrap, orient="vertical", command=self.history_detail_text.yview)
+        dscroll = ttk.Scrollbar(
+            detail_wrap,
+            orient="vertical",
+            command=self.history_detail_text.yview,
+            style="Vertical.TScrollbar",
+        )
         dscroll.grid(row=0, column=1, sticky="ns")
         self.history_detail_text.configure(yscrollcommand=dscroll.set)
+
+        paned.add(hist_card, minsize=180, stretch="always")
+        paned.add(detail_card, minsize=180, stretch="always")
 
     @staticmethod
     def _configure_tree_tags(tree: ttk.Treeview) -> None:
@@ -1056,8 +690,70 @@ class SshUpdaterApp:
         tree.tag_configure("error", foreground=FG_ERROR, background="#450a0a")
         tree.tag_configure("cancelled", foreground="#fdba74")
 
+    def _switch_view(self, view_name: str) -> None:
+        self.active_view = view_name
+        if view_name == "dashboard":
+            self.view_dashboard.tkraise()
+            self.btn_nav_dash.configure(bg=NAV_ACTIVE, fg=FG_PRIMARY)
+            self.btn_nav_dash._base_bg = NAV_ACTIVE  # type: ignore[attr-defined]
+            self.btn_nav_hist.configure(bg=BG_RAIL, fg=FG_SECONDARY)
+            self.btn_nav_hist._base_bg = BG_RAIL  # type: ignore[attr-defined]
+        else:
+            self._refresh_history_tab()
+            self.view_history.tkraise()
+            self.btn_nav_hist.configure(bg=NAV_ACTIVE, fg=FG_PRIMARY)
+            self.btn_nav_hist._base_bg = NAV_ACTIVE  # type: ignore[attr-defined]
+            self.btn_nav_dash.configure(bg=BG_RAIL, fg=FG_SECONDARY)
+            self.btn_nav_dash._base_bg = BG_RAIL  # type: ignore[attr-defined]
+
+    def _copy_text_widget(self, widget: tk.Text) -> None:
+        content = widget.get("1.0", tk.END).strip()
+        if not content:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(content)
+        self._set_banner("Copied output to clipboard.", BG_SURFACE, FG_INFO, ACCENT_INFO)
+
+    def _set_banner(self, text: str, bg: str, fg: str, strip: str = ACCENT_INFO) -> None:
+        self.banner_card.configure(bg=bg)
+        self.banner_strip.configure(bg=strip)
+        self.status_banner.configure(text=text, bg=bg, fg=fg)
+
+    def _update_kpis(self) -> None:
+        all_servers = self.db.list_servers(only_enabled=False)
+        total = len(all_servers)
+        uptodate = 0
+        reboot = 0
+        failed = 0
+        for srv in all_servers:
+            if srv.last_reboot_required:
+                reboot += 1
+            if srv.last_status in ("error", "reboot_failed"):
+                failed += 1
+            elif srv.last_status in ("up_to_date", "upgraded", "reboot_initiated"):
+                uptodate += 1
+        self.kpi_vars["total"].set(str(total))
+        self.kpi_vars["uptodate"].set(str(uptodate))
+        self.kpi_vars["reboot"].set(str(reboot))
+        self.kpi_vars["failed"].set(str(failed))
+
+    def _on_group_filter_changed(self) -> None:
+        selected_group = self.var_group_filter.get()
+        self.btn_run.configure(text="Run All" if selected_group == "All Groups" else "Run Group")
+        self._reload_servers_table()
+
     def _reload_servers_table(self) -> None:
-        self.servers = self.db.list_servers(only_enabled=False)
+        groups = ["All Groups", *self.db.list_groups()]
+        self.combo_group_filter.configure(values=groups)
+        selected_group = self.var_group_filter.get()
+        if selected_group not in groups:
+            selected_group = "All Groups"
+            self.var_group_filter.set("All Groups")
+        self.btn_run.configure(text="Run All" if selected_group == "All Groups" else "Run Group")
+
+        group_arg = None if selected_group == "All Groups" else selected_group
+        self.servers = self.db.list_servers(only_enabled=False, group_name=group_arg)
+
         for item_id in self.tree.get_children():
             self.tree.delete(item_id)
         self.row_by_alias.clear()
@@ -1102,6 +798,7 @@ class SshUpdaterApp:
                 tk.END,
                 values=(
                     srv.alias,
+                    srv.group_name,
                     distro_label,
                     enabled_label,
                     status_text,
@@ -1113,18 +810,21 @@ class SshUpdaterApp:
             )
             self.row_by_alias[srv.alias] = item_id
 
-        if not self.servers:
+        self._update_kpis()
+        if not self.servers and selected_group == "All Groups":
             self._set_banner(
-                "No servers saved in SQLite yet. Click 'Add Server' to add your SSH aliases and sudo passwords.",
+                "No servers saved yet. Click '+ Add Server' or 'Import SSH Config' to get started.",
                 BG_WARNING,
                 FG_WARNING,
+                ACCENT_WARNING,
             )
         elif not self.is_running:
             enabled_count = sum(1 for s in self.servers if s.enabled)
             self._set_banner(
-                f"Loaded {len(self.servers)} server(s) ({enabled_count} enabled) from SQLite — ready.",
-                BG_ROOT,
-                FG_MUTED,
+                f"Showing {len(self.servers)} server(s) ({enabled_count} enabled) — ready.",
+                BG_SURFACE,
+                FG_SECONDARY,
+                ACCENT_INFO,
             )
 
         self._refresh_buttons()
@@ -1211,8 +911,65 @@ class SshUpdaterApp:
         self.history_detail_text.insert("1.0", full_text)
         self.history_detail_text.configure(state="disabled")
 
-    def _set_banner(self, text: str, bg: str, fg: str) -> None:
-        self.status_banner.configure(text=text, bg=bg, fg=fg)
+    def _on_export_logs(self, fmt: str) -> None:
+        selected_filter = self.var_history_filter.get()
+        alias_arg = None if selected_filter == "All" else selected_filter
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        ext = f".{fmt}"
+        default_name = f"ssh-updater-logs-{stamp}{ext}"
+        filetypes = [("CSV files", "*.csv")] if fmt == "csv" else [("Text files", "*.txt")]
+        dest = filedialog.asksaveasfilename(
+            title=f"Export Logs as {fmt.upper()}",
+            initialfile=default_name,
+            defaultextension=ext,
+            filetypes=filetypes,
+            parent=self.root,
+        )
+        if not dest:
+            return
+
+        try:
+            if fmt == "csv":
+                count = self.db.export_logs_csv(Path(dest), alias=alias_arg)
+            else:
+                count = self.db.export_logs_txt(Path(dest), alias=alias_arg)
+            self._set_banner(
+                f"Exported {count} log record(s) to {Path(dest).name}.",
+                BG_SUCCESS,
+                FG_SUCCESS,
+                ACCENT_SUCCESS,
+            )
+        except Exception as exc:
+            messagebox.showerror("Export Failed", str(exc))
+
+    def _on_clean_old_logs(self) -> None:
+        days = simpledialog.askinteger(
+            "Clean Old Logs",
+            "Delete run logs older than how many days?",
+            initialvalue=30,
+            minvalue=0,
+            maxvalue=3650,
+            parent=self.root,
+        )
+        if days is None:
+            return
+        if not messagebox.askyesno(
+            "Confirm Log Cleanup",
+            f"Permanently delete all run logs older than {days} day(s)?",
+            parent=self.root,
+        ):
+            return
+        try:
+            deleted = self.db.prune_logs_older_than(days)
+            self._refresh_history_tab()
+            self._set_banner(
+                f"Deleted {deleted} log record(s) older than {days} day(s).",
+                BG_SURFACE,
+                FG_INFO,
+                ACCENT_INFO,
+            )
+        except Exception as exc:
+            messagebox.showerror("Cleanup Failed", str(exc))
 
     def _append_log(self, text: str, tag: str = "normal") -> None:
         self.log_text.configure(state="normal")
@@ -1237,27 +994,37 @@ class SshUpdaterApp:
 
     def _refresh_buttons(self) -> None:
         if self.is_running:
-            self.btn_run.configure(state="disabled")
-            self.btn_check_only.configure(state="disabled")
-            self.btn_run_selected.configure(state="disabled")
+            for btn in (
+                self.btn_run,
+                self.btn_check_only,
+                self.btn_run_selected,
+                self.btn_test_conn,
+                self.btn_manage_groups,
+                self.btn_import_ssh,
+                self.btn_add,
+                self.btn_edit,
+                self.btn_delete,
+                self.btn_reboot,
+            ):
+                btn.configure(state="disabled")
             self.btn_stop.configure(state="normal")
             self.combo_parallel.configure(state="disabled")
-            self.btn_import_ssh.configure(state="disabled")
-            self.btn_add.configure(state="disabled")
-            self.btn_edit.configure(state="disabled")
-            self.btn_delete.configure(state="disabled")
-            self.btn_reboot.configure(state="disabled")
+            self.combo_group_filter.configure(state="disabled")
         else:
             self.btn_run.configure(state="normal")
             self.btn_check_only.configure(state="normal")
             self.btn_stop.configure(state="disabled")
             self.combo_parallel.configure(state="readonly")
+            self.combo_group_filter.configure(state="readonly")
+            self.btn_manage_groups.configure(state="normal")
             self.btn_import_ssh.configure(state="normal")
             self.btn_add.configure(state="normal")
             selected = self._selected_server()
-            self.btn_run_selected.configure(state="normal" if selected else "disabled")
-            self.btn_edit.configure(state="normal" if selected else "disabled")
-            self.btn_delete.configure(state="normal" if selected else "disabled")
+            row_state = "normal" if selected else "disabled"
+            self.btn_run_selected.configure(state=row_state)
+            self.btn_test_conn.configure(state=row_state)
+            self.btn_edit.configure(state=row_state)
+            self.btn_delete.configure(state=row_state)
             can_reboot = bool(
                 selected
                 and (
@@ -1266,6 +1033,13 @@ class SshUpdaterApp:
                 )
             )
             self.btn_reboot.configure(state="normal" if can_reboot else "disabled")
+
+    def _on_manage_groups(self) -> None:
+        if self.is_running:
+            return
+        dlg = ManageGroupsDialog(self.root, self.db)
+        self.root.wait_window(dlg)
+        self._reload_servers_table()
 
     def _on_import_ssh_config(self) -> None:
         if self.is_running:
@@ -1278,16 +1052,27 @@ class SshUpdaterApp:
             )
             return
 
-        existing_aliases = {s.alias for s in self.servers}
-        dlg = ImportSshConfigDialog(self.root, discovered=discovered, existing_aliases=existing_aliases)
+        existing_aliases = {s.alias for s in self.db.list_servers(only_enabled=False)}
+        dlg = ImportSshConfigDialog(
+            self.root,
+            discovered=discovered,
+            existing_aliases=existing_aliases,
+            existing_groups=self.db.list_groups(),
+        )
         self.root.wait_window(dlg)
         if not dlg.result:
             return
 
         added = 0
-        for alias, sudo_pw, distro_key in dlg.result:
+        for alias, sudo_pw, distro_key, group_name in dlg.result:
             try:
-                self.db.add_server(alias=alias, sudo_password=sudo_pw, enabled=True, distro=distro_key)
+                self.db.add_server(
+                    alias=alias,
+                    sudo_password=sudo_pw,
+                    enabled=True,
+                    distro=distro_key,
+                    group_name=group_name,
+                )
                 added += 1
             except ValueError:
                 continue
@@ -1298,11 +1083,11 @@ class SshUpdaterApp:
     def _on_add_server(self) -> None:
         if self.is_running:
             return
-        dlg = ServerDialog(self.root, existing=None)
+        dlg = ServerDialog(self.root, existing=None, existing_groups=self.db.list_groups())
         self.root.wait_window(dlg)
         if dlg.result is None:
             return
-        alias, pw, enabled, notes, distro_key = dlg.result
+        alias, pw, enabled, notes, distro_key, group_name, autoremove = dlg.result
         try:
             self.db.add_server(
                 alias=alias,
@@ -1310,6 +1095,8 @@ class SshUpdaterApp:
                 enabled=enabled,
                 notes=notes,
                 distro=distro_key,
+                group_name=group_name,
+                autoremove=autoremove,
             )
             self._reload_servers_table()
         except Exception as exc:
@@ -1321,11 +1108,11 @@ class SshUpdaterApp:
         selected = self._selected_server()
         if selected is None or selected.id is None:
             return
-        dlg = ServerDialog(self.root, existing=selected)
+        dlg = ServerDialog(self.root, existing=selected, existing_groups=self.db.list_groups())
         self.root.wait_window(dlg)
         if dlg.result is None:
             return
-        alias, pw, enabled, notes, distro_key = dlg.result
+        alias, pw, enabled, notes, distro_key, group_name, autoremove = dlg.result
         try:
             self.db.update_server(
                 server_id=selected.id,
@@ -1334,6 +1121,8 @@ class SshUpdaterApp:
                 enabled=enabled,
                 notes=notes,
                 distro=distro_key,
+                group_name=group_name,
+                autoremove=autoremove,
             )
             self._reload_servers_table()
         except Exception as exc:
@@ -1350,33 +1139,40 @@ class SshUpdaterApp:
         self.db.delete_server(selected.id)
         self._reload_servers_table()
 
+    def _filtered_enabled_targets(self) -> list[ServerTarget]:
+        selected_group = self.var_group_filter.get()
+        group_arg = None if selected_group == "All Groups" else selected_group
+        return self.db.list_servers(only_enabled=True, group_name=group_arg)
+
     def _on_run_all(self) -> None:
         if self.is_running:
             return
-        enabled_targets = self.db.list_servers(only_enabled=True)
-        if not enabled_targets:
+        targets = self._filtered_enabled_targets()
+        if not targets:
             self._set_banner(
-                "No enabled servers found in SQLite. Click 'Add Server' or 'Import SSH Config'.",
+                "No enabled servers in the current view. Click '+ Add Server' or 'Import SSH Config'.",
                 BG_WARNING,
                 FG_WARNING,
+                ACCENT_WARNING,
             )
             self._append_log("\n[INFO] No enabled servers to run.\n", "warning")
             return
-        self._start_batch(enabled_targets, check_only=False)
+        self._start_batch(targets, check_only=False)
 
     def _on_check_only(self) -> None:
         if self.is_running:
             return
-        enabled_targets = self.db.list_servers(only_enabled=True)
-        if not enabled_targets:
+        targets = self._filtered_enabled_targets()
+        if not targets:
             self._set_banner(
-                "No enabled servers found in SQLite. Click 'Add Server' or 'Import SSH Config'.",
+                "No enabled servers in the current view. Click '+ Add Server' or 'Import SSH Config'.",
                 BG_WARNING,
                 FG_WARNING,
+                ACCENT_WARNING,
             )
             self._append_log("\n[INFO] No enabled servers to check.\n", "warning")
             return
-        self._start_batch(enabled_targets, check_only=True)
+        self._start_batch(targets, check_only=True)
 
     def _on_run_selected(self) -> None:
         if self.is_running:
@@ -1386,7 +1182,38 @@ class SshUpdaterApp:
             return
         self._start_batch([selected], check_only=False)
 
+    def _on_test_connection(self) -> None:
+        if self.is_running:
+            return
+        selected = self._selected_server()
+        if selected is None:
+            return
+
+        self.cancel_event.clear()
+        self.is_running = True
+        self._refresh_buttons()
+        self._set_banner(f"Testing SSH & sudo connection to {selected.alias}...", BG_INFO, FG_INFO, ACCENT_INFO)
+        self._append_log(f"\n=== Testing connection to {selected.alias} ===\n", "info")
+
+        row_id = self.row_by_alias.get(selected.alias)
+        if row_id:
+            vals = list(self.tree.item(row_id, "values"))
+            vals[4] = "Testing connection..."
+            self.tree.item(row_id, values=tuple(vals), tags=("running",))
+
+        def worker() -> None:
+            ok, msg, detected = self.runner.test_connection(
+                target=selected,
+                on_output=lambda line: self.ui_queue.put(("log", _scrub_secret(line, selected.sudo_password), "normal")),
+                cancel_event=self.cancel_event,
+            )
+            self.ui_queue.put(("test_done", selected.alias, ok, msg, detected))
+
+        self.worker_thread = threading.Thread(target=worker, daemon=True)
+        self.worker_thread.start()
+
     def _start_batch(self, targets: list[ServerTarget], check_only: bool = False) -> None:
+        self._switch_view("dashboard")
         self.run_results.clear()
         self._reload_servers_table()
         self.cancel_event.clear()
@@ -1405,8 +1232,9 @@ class SshUpdaterApp:
         mode_label = "check-only" if check_only else "update"
         self._set_banner(
             f"Starting {mode_label} for {total} server(s) (parallel={workers})...",
-            BG_INFO_BANNER,
+            BG_INFO,
             FG_INFO,
+            ACCENT_INFO,
         )
         self._append_log(
             f"\n=== Starting {mode_label} batch {batch_id} for {total} server(s) (workers={workers}) ===\n",
@@ -1426,10 +1254,7 @@ class SshUpdaterApp:
             def on_output(line: str, buf=server_lines, secret=target.sudo_password, alias=target.alias) -> None:
                 clean_line = _scrub_secret(line, secret)
                 buf.append(clean_line)
-                if workers > 1 and clean_line.strip():
-                    ui_line = f"[{alias}] {clean_line}"
-                else:
-                    ui_line = clean_line
+                ui_line = f"[{alias}] {clean_line}" if (workers > 1 and clean_line.strip()) else clean_line
                 self.ui_queue.put(("log", ui_line, "normal"))
 
             result = self.runner.run_server(
@@ -1440,6 +1265,7 @@ class SshUpdaterApp:
                 ),
                 cancel_event=self.cancel_event,
                 check_only=check_only,
+                autoremove=target.autoremove,
             )
 
             finished_at = _now_str()
@@ -1504,7 +1330,7 @@ class SshUpdaterApp:
         if self.is_running:
             self.cancel_event.set()
             self.runner.terminate_active()
-            self._set_banner("Stopping batch run...", BG_WARNING, FG_WARNING)
+            self._set_banner("Stopping active operations...", BG_WARNING, FG_WARNING, ACCENT_WARNING)
             self._append_log("\n[STOPPING...]\n", "warning")
 
     def _on_reboot_selected(self) -> None:
@@ -1523,7 +1349,7 @@ class SshUpdaterApp:
         self.cancel_event.clear()
         self.is_running = True
         self._refresh_buttons()
-        self._set_banner(f"Rebooting {selected.alias}...", BG_WARNING, FG_WARNING)
+        self._set_banner(f"Rebooting {selected.alias}...", BG_WARNING, FG_WARNING, ACCENT_WARNING)
         self._append_log(f"\n=== Rebooting {selected.alias} ===\n", "warning")
 
         def worker() -> None:
@@ -1585,36 +1411,46 @@ class SshUpdaterApp:
         if self.active_workers > 1:
             self._set_banner(
                 f"Running {total} server(s) (parallel={self.active_workers}) — {alias}: {label}",
-                BG_INFO_BANNER,
+                BG_INFO,
                 FG_INFO,
+                ACCENT_INFO,
             )
         else:
-            self._set_banner(f"Running {idx + 1}/{total}: {alias} — {label}", BG_INFO_BANNER, FG_INFO)
+            self._set_banner(f"Running {idx + 1}/{total}: {alias} — {label}", BG_INFO, FG_INFO, ACCENT_INFO)
+
         row_id = self.row_by_alias.get(alias)
         if row_id:
-            current = self.tree.item(row_id, "values")
-            self.tree.item(
-                row_id,
-                values=(current[0], current[1], current[2], label, current[4], current[5], current[6]),
-                tags=("running",),
-            )
+            vals = list(self.tree.item(row_id, "values"))
+            vals[4] = label
+            self.tree.item(row_id, values=tuple(vals), tags=("running",))
 
     def _handle_server_done(self, result: ServerRunResult, finished_at: str) -> None:
         self.run_results[result.alias] = result
         row_id = self.row_by_alias.get(result.alias)
         current_vals = self.tree.item(row_id, "values") if row_id else None
-        distro_label = str(current_vals[1]) if current_vals else "Auto"
-        enabled_label = str(current_vals[2]) if current_vals else "Yes"
+        group_label = str(current_vals[1]) if current_vals else "General"
+        distro_label = str(current_vals[2]) if current_vals else "Auto"
+        enabled_label = str(current_vals[3]) if current_vals else "Yes"
 
         if result.cancelled:
             if row_id:
                 self.tree.item(
                     row_id,
-                    values=(result.alias, distro_label, enabled_label, "Cancelled", "-", "-", finished_at),
+                    values=(
+                        result.alias,
+                        group_label,
+                        distro_label,
+                        enabled_label,
+                        "Cancelled",
+                        "-",
+                        "-",
+                        finished_at,
+                    ),
                     tags=("cancelled",),
                 )
             self._append_log(f"[{result.alias}] Cancelled.\n", "warning")
             self._refresh_history_tab()
+            self._update_kpis()
             return
 
         if not result.success:
@@ -1623,6 +1459,7 @@ class SshUpdaterApp:
                     row_id,
                     values=(
                         result.alias,
+                        group_label,
                         distro_label,
                         enabled_label,
                         f"Failed: {result.error_message}",
@@ -1634,6 +1471,7 @@ class SshUpdaterApp:
                 )
             self._append_log(f"[{result.alias}] ERROR: {result.error_message}\n", "error")
             self._refresh_history_tab()
+            self._update_kpis()
             return
 
         if result.check_only and result.updates_found > 0:
@@ -1668,6 +1506,7 @@ class SshUpdaterApp:
                 row_id,
                 values=(
                     result.alias,
+                    group_label,
                     distro_label,
                     enabled_label,
                     status_text,
@@ -1678,6 +1517,7 @@ class SshUpdaterApp:
                 tags=(tag,),
             )
         self._refresh_history_tab()
+        self._update_kpis()
 
     def _handle_all_done(self, cancelled: bool, check_only: bool, total: int) -> None:
         self.is_running = False
@@ -1691,6 +1531,7 @@ class SshUpdaterApp:
                 f"Cancelled: {len(self.run_results)}/{total} processed | {upgraded} upgraded | {reboots} needs reboot | {failed} failed",
                 BG_WARNING,
                 FG_WARNING,
+                ACCENT_WARNING,
             )
         else:
             if check_only:
@@ -1699,15 +1540,35 @@ class SshUpdaterApp:
                 summary = f"All done: {total} checked | {upgraded} upgraded | {reboots} needs reboot | {failed} failed"
 
             if failed > 0:
-                self._set_banner(summary, BG_ERROR, FG_ERROR)
+                self._set_banner(summary, BG_ERROR, FG_ERROR, ACCENT_ERROR)
             elif reboots > 0 or (check_only and with_updates > 0):
-                self._set_banner(summary, BG_WARNING, FG_WARNING)
+                self._set_banner(summary, BG_WARNING, FG_WARNING, ACCENT_WARNING)
             else:
-                self._set_banner(summary, BG_SUCCESS, FG_SUCCESS)
+                self._set_banner(summary, BG_SUCCESS, FG_SUCCESS, ACCENT_SUCCESS)
             self._append_log(f"\n=== {summary} ===\n", "info")
 
-        self.servers = self.db.list_servers(only_enabled=False)
+        selected_group = self.var_group_filter.get()
+        group_arg = None if selected_group == "All Groups" else selected_group
+        self.servers = self.db.list_servers(only_enabled=False, group_name=group_arg)
+        self._update_kpis()
         self._refresh_history_tab()
+        self._refresh_buttons()
+
+    def _handle_test_done(self, alias: str, ok: bool, msg: str, _detected: str) -> None:
+        self.is_running = False
+        row_id = self.row_by_alias.get(alias)
+        if row_id:
+            vals = list(self.tree.item(row_id, "values"))
+            vals[4] = "Connection OK" if ok else f"Test failed: {msg}"
+            self.tree.item(row_id, values=tuple(vals), tags=("uptodate" if ok else "error",))
+
+        if ok:
+            self._set_banner(f"[{alias}] {msg}", BG_SUCCESS, FG_SUCCESS, ACCENT_SUCCESS)
+            self._append_log(f"[{alias}] {msg}\n", "success")
+        else:
+            self._set_banner(f"[{alias}] {msg}", BG_ERROR, FG_ERROR, ACCENT_ERROR)
+            self._append_log(f"[{alias}] ERROR: {msg}\n", "error")
+
         self._refresh_buttons()
 
     def _handle_reboot_done(self, alias: str, ok: bool, msg: str, finished_at: str) -> None:
@@ -1716,25 +1577,28 @@ class SshUpdaterApp:
         if row_id:
             vals = list(self.tree.item(row_id, "values"))
             if ok:
-                vals[3] = "Reboot initiated"
-                vals[5] = "No"
-                vals[6] = finished_at
+                vals[4] = "Reboot initiated"
+                vals[6] = "No"
+                vals[7] = finished_at
                 self.tree.item(row_id, values=tuple(vals), tags=("uptodate",))
                 if alias in self.run_results:
                     self.run_results[alias].reboot_required = False
             else:
-                vals[3] = f"Reboot failed: {msg}"
-                vals[6] = finished_at
+                vals[4] = f"Reboot failed: {msg}"
+                vals[7] = finished_at
                 self.tree.item(row_id, values=tuple(vals), tags=("error",))
 
         if ok:
-            self._set_banner(msg, BG_SUCCESS, FG_SUCCESS)
+            self._set_banner(msg, BG_SUCCESS, FG_SUCCESS, ACCENT_SUCCESS)
             self._append_log(f"\n[REBOOT] {msg}\n", "success")
         else:
-            self._set_banner(f"Reboot failed: {msg}", BG_ERROR, FG_ERROR)
+            self._set_banner(f"Reboot failed: {msg}", BG_ERROR, FG_ERROR, ACCENT_ERROR)
             self._append_log(f"\n[ERROR] {msg}\n", "error")
 
-        self.servers = self.db.list_servers(only_enabled=False)
+        selected_group = self.var_group_filter.get()
+        group_arg = None if selected_group == "All Groups" else selected_group
+        self.servers = self.db.list_servers(only_enabled=False, group_name=group_arg)
+        self._update_kpis()
         self._refresh_history_tab()
         self._refresh_buttons()
 
@@ -1751,6 +1615,8 @@ class SshUpdaterApp:
                     self._handle_server_done(item[1], item[2])
                 elif kind == "all_done":
                     self._handle_all_done(item[1], item[2], item[3])
+                elif kind == "test_done":
+                    self._handle_test_done(item[1], item[2], item[3], item[4])
                 elif kind == "reboot_done":
                     self._handle_reboot_done(item[1], item[2], item[3], item[4])
         except queue.Empty:
@@ -1774,7 +1640,7 @@ def create_app(
     db_path: Path = DB_PATH,
 ) -> tk.Tk:
     """Create and configure the Tkinter root window."""
-    _enable_dpi_awareness()
+    enable_dpi_awareness()
     root = tk.Tk()
     root._app = SshUpdaterApp(root, auto_start=auto_start, env_path=env_path, db_path=db_path)
     return root

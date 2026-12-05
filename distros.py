@@ -1,4 +1,4 @@
-"""Linux distribution registry and single-line POSIX update/check scripts."""
+"""Linux distribution registry and single-line POSIX update/check/test scripts."""
 
 from dataclasses import dataclass
 
@@ -34,23 +34,31 @@ _DISK_PREFLIGHT = (
 )
 
 
-def _upgrade_or_check_block(upgrade_cmd: str, check_only: bool) -> str:
+def _upgrade_or_check_block(
+    upgrade_cmd: str,
+    check_only: bool,
+    autoremove: bool,
+    autoremove_cmd: str,
+) -> str:
     if check_only:
         return 'echo "__CHECK_ONLY__"'
+    cleanup_part = f"{autoremove_cmd}; " if (autoremove and autoremove_cmd) else ""
     return (
         f"{_DISK_PREFLIGHT}; "
         'echo "__STAGE__:UPGRADE"; '
         f"{upgrade_cmd}; "
+        f"{cleanup_part}"
         'echo "__UPGRADED__:$COUNT"'
     )
 
 
-def _build_debian_body(check_only: bool) -> str:
+def _build_debian_body(check_only: bool, autoremove: bool) -> str:
     upgrade_cmd = (
         "DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get upgrade -y "
         '-o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" </dev/null'
     )
-    action_block = _upgrade_or_check_block(upgrade_cmd, check_only)
+    autoremove_cmd = "DEBIAN_FRONTEND=noninteractive apt-get autoremove -y </dev/null"
+    action_block = _upgrade_or_check_block(upgrade_cmd, check_only, autoremove, autoremove_cmd)
     return (
         'echo "__DISTRO__:debian_ubuntu"; '
         'echo "__STAGE__:UPDATE"; '
@@ -79,8 +87,19 @@ def _build_debian_body(check_only: bool) -> str:
     )
 
 
-def _build_dnf_yum_body(distro_key: str, tool: str, upgrade_subcmd: str, check_only: bool) -> str:
-    action_block = _upgrade_or_check_block(f"{tool} {upgrade_subcmd} -y </dev/null", check_only)
+def _build_dnf_yum_body(
+    distro_key: str,
+    tool: str,
+    upgrade_subcmd: str,
+    check_only: bool,
+    autoremove: bool,
+) -> str:
+    action_block = _upgrade_or_check_block(
+        f"{tool} {upgrade_subcmd} -y </dev/null",
+        check_only,
+        autoremove,
+        f"{tool} autoremove -y </dev/null",
+    )
     return (
         f'echo "__DISTRO__:{distro_key}"; '
         'echo "__STAGE__:UPDATE"; '
@@ -113,8 +132,17 @@ def _build_dnf_yum_body(distro_key: str, tool: str, upgrade_subcmd: str, check_o
     )
 
 
-def _build_arch_body(check_only: bool) -> str:
-    action_block = _upgrade_or_check_block("pacman -Su --noconfirm </dev/null", check_only)
+def _build_arch_body(check_only: bool, autoremove: bool) -> str:
+    autoremove_cmd = (
+        'ORPHANS=$(pacman -Qdtq </dev/null || true); '
+        'if [ -n "$ORPHANS" ]; then pacman -Rns --noconfirm $ORPHANS </dev/null; fi'
+    )
+    action_block = _upgrade_or_check_block(
+        "pacman -Su --noconfirm </dev/null",
+        check_only,
+        autoremove,
+        autoremove_cmd,
+    )
     return (
         'echo "__DISTRO__:arch"; '
         'echo "__STAGE__:UPDATE"; '
@@ -139,8 +167,13 @@ def _build_arch_body(check_only: bool) -> str:
     )
 
 
-def _build_opensuse_body(check_only: bool) -> str:
-    action_block = _upgrade_or_check_block("zypper --non-interactive update -y </dev/null", check_only)
+def _build_opensuse_body(check_only: bool, autoremove: bool) -> str:
+    action_block = _upgrade_or_check_block(
+        "zypper --non-interactive update -y </dev/null",
+        check_only,
+        autoremove,
+        "zypper --non-interactive clean </dev/null",
+    )
     return (
         'echo "__DISTRO__:opensuse"; '
         'echo "__STAGE__:UPDATE"; '
@@ -162,8 +195,13 @@ def _build_opensuse_body(check_only: bool) -> str:
     )
 
 
-def _build_alpine_body(check_only: bool) -> str:
-    action_block = _upgrade_or_check_block("apk upgrade </dev/null", check_only)
+def _build_alpine_body(check_only: bool, autoremove: bool) -> str:
+    action_block = _upgrade_or_check_block(
+        "apk upgrade </dev/null",
+        check_only,
+        autoremove,
+        "apk cache clean </dev/null",
+    )
     return (
         'echo "__DISTRO__:alpine"; '
         'echo "__STAGE__:UPDATE"; '
@@ -187,15 +225,15 @@ def _build_alpine_body(check_only: bool) -> str:
     )
 
 
-def _build_auto_script(check_only: bool) -> str:
+def _build_auto_script(check_only: bool, autoremove: bool) -> str:
     return (
         "set -e; "
-        f"if command -v apt-get >/dev/null 2>&1; then {_build_debian_body(check_only)}; "
-        f"elif command -v dnf >/dev/null 2>&1; then {_build_dnf_yum_body('rhel_fedora', 'dnf', 'upgrade', check_only)}; "
-        f"elif command -v yum >/dev/null 2>&1; then {_build_dnf_yum_body('centos_yum', 'yum', 'update', check_only)}; "
-        f"elif command -v pacman >/dev/null 2>&1; then {_build_arch_body(check_only)}; "
-        f"elif command -v zypper >/dev/null 2>&1; then {_build_opensuse_body(check_only)}; "
-        f"elif command -v apk >/dev/null 2>&1; then {_build_alpine_body(check_only)}; "
+        f"if command -v apt-get >/dev/null 2>&1; then {_build_debian_body(check_only, autoremove)}; "
+        f"elif command -v dnf >/dev/null 2>&1; then {_build_dnf_yum_body('rhel_fedora', 'dnf', 'upgrade', check_only, autoremove)}; "
+        f"elif command -v yum >/dev/null 2>&1; then {_build_dnf_yum_body('centos_yum', 'yum', 'update', check_only, autoremove)}; "
+        f"elif command -v pacman >/dev/null 2>&1; then {_build_arch_body(check_only, autoremove)}; "
+        f"elif command -v zypper >/dev/null 2>&1; then {_build_opensuse_body(check_only, autoremove)}; "
+        f"elif command -v apk >/dev/null 2>&1; then {_build_alpine_body(check_only, autoremove)}; "
         'else echo "No supported package manager found (apt-get, dnf, yum, pacman, zypper, apk)." >&2; exit 1; '
         "fi"
     )
@@ -216,12 +254,16 @@ _DISTRO_BY_LABEL = {spec.label: spec for spec in DISTROS}
 
 _SCRIPT_BUILDERS = {
     "auto": _build_auto_script,
-    "debian_ubuntu": lambda check_only: f"set -e; {_build_debian_body(check_only)}",
-    "rhel_fedora": lambda check_only: f"set -e; {_build_dnf_yum_body('rhel_fedora', 'dnf', 'upgrade', check_only)}",
-    "centos_yum": lambda check_only: f"set -e; {_build_dnf_yum_body('centos_yum', 'yum', 'update', check_only)}",
-    "arch": lambda check_only: f"set -e; {_build_arch_body(check_only)}",
-    "opensuse": lambda check_only: f"set -e; {_build_opensuse_body(check_only)}",
-    "alpine": lambda check_only: f"set -e; {_build_alpine_body(check_only)}",
+    "debian_ubuntu": lambda check_only, autoremove: f"set -e; {_build_debian_body(check_only, autoremove)}",
+    "rhel_fedora": lambda check_only, autoremove: (
+        f"set -e; {_build_dnf_yum_body('rhel_fedora', 'dnf', 'upgrade', check_only, autoremove)}"
+    ),
+    "centos_yum": lambda check_only, autoremove: (
+        f"set -e; {_build_dnf_yum_body('centos_yum', 'yum', 'update', check_only, autoremove)}"
+    ),
+    "arch": lambda check_only, autoremove: f"set -e; {_build_arch_body(check_only, autoremove)}",
+    "opensuse": lambda check_only, autoremove: f"set -e; {_build_opensuse_body(check_only, autoremove)}",
+    "alpine": lambda check_only, autoremove: f"set -e; {_build_alpine_body(check_only, autoremove)}",
 }
 
 
@@ -240,10 +282,37 @@ def get_distro_by_label(label: str) -> DistroSpec:
     return _DISTRO_BY_LABEL[label]
 
 
-def build_update_script(distro_key: str, check_only: bool = False) -> str:
+def build_update_script(
+    distro_key: str,
+    check_only: bool = False,
+    autoremove: bool = False,
+) -> str:
     """Return the single-line POSIX sh update or check-only script for the distro key."""
     spec = get_distro(distro_key)
-    return _SCRIPT_BUILDERS[spec.key](check_only)
+    return _SCRIPT_BUILDERS[spec.key](check_only, autoremove)
+
+
+def build_test_connection_script() -> str:
+    """Return a single-line POSIX sh probe to verify SSH, sudo, OS, distro, and disk."""
+    return (
+        "set -e; "
+        "if command -v apt-get >/dev/null 2>&1; then D=debian_ubuntu; "
+        "elif command -v dnf >/dev/null 2>&1; then D=rhel_fedora; "
+        "elif command -v yum >/dev/null 2>&1; then D=centos_yum; "
+        "elif command -v pacman >/dev/null 2>&1; then D=arch; "
+        "elif command -v zypper >/dev/null 2>&1; then D=opensuse; "
+        "elif command -v apk >/dev/null 2>&1; then D=alpine; "
+        "else D=unknown; fi; "
+        'echo "__DISTRO__:$D"; '
+        'PRETTY_NAME=""; '
+        "if [ -f /etc/os-release ]; then . /etc/os-release; fi; "
+        'echo "__OS__:${PRETTY_NAME:-Linux}"; '
+        "set -- $(df -Pk / 2>/dev/null | tail -n 1); "
+        "KB=${4:-0}; "
+        'case "$KB" in *[!0-9]*|"") KB=0 ;; esac; '
+        "MB=$((KB / 1024)); "
+        'echo "__DISK_FREE__:${MB}MB"'
+    )
 
 
 def list_distro_labels() -> list[str]:

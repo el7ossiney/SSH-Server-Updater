@@ -1,5 +1,6 @@
 """Unit tests for env_loader and SshAliasRunner."""
 
+from datetime import datetime, timedelta
 from pathlib import Path
 import sqlite3
 import sys
@@ -10,7 +11,14 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from db_store import DatabaseStore
-from distros import DISTROS, build_update_script, get_distro, get_distro_by_label, list_distro_labels
+from distros import (
+    DISTROS,
+    build_test_connection_script,
+    build_update_script,
+    get_distro,
+    get_distro_by_label,
+    list_distro_labels,
+)
 from env_loader import load_targets, normalize_alias_key, parse_env_file
 from models import RunLogEntry, ServerTarget
 from secret_box import protect_secret, unprotect_secret
@@ -833,6 +841,194 @@ class TestSshConfigParser(unittest.TestCase):
             self.assertEqual(hosts[0].user, "deploy")
             self.assertEqual(hosts[2].hostname, "192.168.1.10")
             self.assertEqual(hosts[2].user, "ubuntu")
+
+
+class TestV11Features(unittest.TestCase):
+    def test_distros_autoremove_and_test_connection_script(self) -> None:
+        probe = build_test_connection_script()
+        self.assertNotIn("'", probe)
+        self.assertNotIn("\n", probe)
+        for marker in ("__DISTRO__:", "__OS__:", "__DISK_FREE__:"):
+            self.assertIn(marker, probe)
+
+        deb_auto = build_update_script("debian_ubuntu", check_only=False, autoremove=True)
+        self.assertIn("apt-get autoremove -y", deb_auto)
+        self.assertNotIn("'", deb_auto)
+
+        dnf_auto = build_update_script("rhel_fedora", check_only=False, autoremove=True)
+        self.assertIn("dnf autoremove -y", dnf_auto)
+        self.assertNotIn("'", dnf_auto)
+
+        # Dry-run must still omit upgrades and autoremove
+        dry_auto = build_update_script("debian_ubuntu", check_only=True, autoremove=True)
+        self.assertNotIn("apt-get upgrade", dry_auto)
+        self.assertNotIn("apt-get autoremove", dry_auto)
+
+    def test_db_groups_migration_prune_and_exports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_path = tmp_dir / "v10.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                """
+                CREATE TABLE servers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    alias TEXT NOT NULL UNIQUE,
+                    sudo_password_enc BLOB NOT NULL DEFAULT X'',
+                    distro TEXT NOT NULL DEFAULT 'auto',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    last_run_at TEXT NOT NULL DEFAULT '',
+                    last_status TEXT NOT NULL DEFAULT '',
+                    last_updates INTEGER NOT NULL DEFAULT 0,
+                    last_reboot_required INTEGER NOT NULL DEFAULT 0,
+                    last_reboot_packages TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO servers (alias, sudo_password_enc, distro, created_at) VALUES (?, ?, ?, ?)",
+                ("old-box", sqlite3.Binary(protect_secret("pw")), "debian_ubuntu", "2026-12-05 17:00:00"),
+            )
+            conn.commit()
+            conn.close()
+
+            store = DatabaseStore(db_path)
+            migrated = store.list_servers()
+            self.assertEqual(migrated[0].group_name, "General")
+            self.assertFalse(migrated[0].autoremove)
+
+            store.add_server("prod-api", "pw1", distro="rhel_fedora", group_name="Production", autoremove=True)
+            store.add_server("lab-1", "pw2", distro="arch", group_name="HomeLab", autoremove=False)
+
+            self.assertEqual(store.list_groups(), ["General", "HomeLab", "Production"])
+            prod_servers = store.list_servers(group_name="Production")
+            self.assertEqual([s.alias for s in prod_servers], ["prod-api"])
+            self.assertTrue(prod_servers[0].autoremove)
+
+            old_ts = (datetime.now() - timedelta(days=45)).strftime("%Y-%m-%d %H:%M:%S")
+            now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            store.record_run(
+                RunLogEntry(
+                    alias="old-box",
+                    action="update",
+                    batch_id="b1",
+                    started_at=old_ts,
+                    finished_at=old_ts,
+                    duration_sec=2.0,
+                    status="up_to_date",
+                    success=True,
+                    output_log="old log\n",
+                )
+            )
+            store.record_run(
+                RunLogEntry(
+                    alias="prod-api",
+                    action="update",
+                    batch_id="b2",
+                    started_at=now_ts,
+                    finished_at=now_ts,
+                    duration_sec=3.5,
+                    status="upgraded",
+                    success=True,
+                    updates_found=2,
+                    upgraded=True,
+                    output_log="recent log\n",
+                )
+            )
+
+            csv_path = tmp_dir / "logs.csv"
+            txt_path = tmp_dir / "logs.txt"
+            self.assertEqual(store.export_logs_csv(csv_path), 2)
+            self.assertEqual(store.export_logs_txt(txt_path), 2)
+            self.assertIn("prod-api", csv_path.read_text(encoding="utf-8-sig"))
+            self.assertIn("recent log", txt_path.read_text(encoding="utf-8"))
+
+            deleted = store.prune_logs_older_than(30)
+            self.assertEqual(deleted, 1)
+            remaining = store.list_recent_logs()
+            self.assertEqual([r.alias for r in remaining], ["prod-api"])
+
+    def test_runner_test_connection_and_autoremove_flag(self) -> None:
+        proc_ok = FakePopenProcess(
+            lines=[
+                b"__DISTRO__:debian_ubuntu\n",
+                b"__OS__:Ubuntu 24.04.1 LTS\n",
+                b"__DISK_FREE__:15360MB\n",
+            ],
+            exit_code=0,
+        )
+        runner_ok = SshAliasRunner(popen_factory=lambda *_a, **_kw: proc_ok)
+        ok, msg, detected = runner_ok.test_connection(
+            ServerTarget(alias="web1", sudo_password="pw"),
+            on_output=lambda _s: None,
+            cancel_event=threading.Event(),
+        )
+        self.assertTrue(ok)
+        self.assertEqual(detected, "debian_ubuntu")
+        self.assertIn("Ubuntu 24.04.1 LTS", msg)
+        self.assertIn("15360MB", msg)
+
+        proc_fail = FakePopenProcess(
+            lines=[b"sudo: 1 incorrect password attempt\n"],
+            exit_code=1,
+        )
+        runner_fail = SshAliasRunner(popen_factory=lambda *_a, **_kw: proc_fail)
+        ok_f, msg_f, det_f = runner_fail.test_connection(
+            ServerTarget(alias="web1", sudo_password="wrong"),
+            on_output=lambda _s: None,
+            cancel_event=threading.Event(),
+        )
+        self.assertFalse(ok_f)
+        self.assertEqual(det_f, "")
+        self.assertIn("Sudo authentication failed", msg_f)
+
+        captured_cmd: list[str] = []
+
+        def cap_factory(cmd, **_kw):
+            captured_cmd.append(cmd[-1])
+            return FakePopenProcess(lines=[b"__STAGE__:UPDATE\n__NO_UPDATES__\n__NO_REBOOT__\n"], exit_code=0)
+
+        runner_auto = SshAliasRunner(popen_factory=cap_factory)
+        runner_auto.run_server(
+            ServerTarget(alias="web1", sudo_password="pw", distro="debian_ubuntu", autoremove=True),
+            on_output=lambda _s: None,
+            on_stage=lambda _s: None,
+            cancel_event=threading.Event(),
+        )
+        self.assertIn("apt-get autoremove -y", captured_cmd[0])
+
+    def test_group_crud_rename_and_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = DatabaseStore(Path(tmp) / "groups.db")
+            self.assertEqual(store.list_groups(), ["General"])
+
+            created = store.add_group("Clients")
+            self.assertEqual(created, "Clients")
+            self.assertEqual(store.list_groups(), ["Clients", "General"])
+            self.assertEqual(store.list_group_counts(), [("Clients", 0), ("General", 0)])
+
+            for bad in ("", "   ", "All Groups", "clients"):
+                with self.assertRaises(ValueError):
+                    store.add_group(bad)
+
+            store.add_server("client-web", "pw", group_name="Clients")
+            self.assertEqual(store.list_group_counts(), [("Clients", 1), ("General", 0)])
+
+            store.rename_group("Clients", "VIP Clients")
+            self.assertEqual(store.list_groups(), ["General", "VIP Clients"])
+            self.assertEqual([s.alias for s in store.list_servers(group_name="VIP Clients")], ["client-web"])
+
+            with self.assertRaises(ValueError):
+                store.rename_group("General", "Default")
+            with self.assertRaises(ValueError):
+                store.delete_group("General")
+
+            reassigned = store.delete_group("VIP Clients")
+            self.assertEqual(reassigned, 1)
+            self.assertEqual(store.list_groups(), ["General"])
+            self.assertEqual(store.list_servers()[0].group_name, "General")
 
 
 if __name__ == "__main__":

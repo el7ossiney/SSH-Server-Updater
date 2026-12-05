@@ -1,7 +1,8 @@
 """SQLite store for SSH server targets (DPAPI-encrypted secrets) and run logs."""
 
 from contextlib import closing
-from datetime import datetime
+import csv
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import sqlite3
@@ -18,6 +19,8 @@ CREATE TABLE IF NOT EXISTS servers (
     alias TEXT NOT NULL UNIQUE,
     sudo_password_enc BLOB NOT NULL DEFAULT X'',
     distro TEXT NOT NULL DEFAULT 'auto',
+    group_name TEXT NOT NULL DEFAULT 'General',
+    autoremove INTEGER NOT NULL DEFAULT 0,
     enabled INTEGER NOT NULL DEFAULT 1,
     notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
@@ -44,6 +47,12 @@ CREATE TABLE IF NOT EXISTS run_logs (
     reboot_packages TEXT NOT NULL DEFAULT '',
     error_message TEXT NOT NULL DEFAULT '',
     output_log TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    created_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_run_logs_alias_id ON run_logs (alias, id DESC);
@@ -101,6 +110,27 @@ class DatabaseStore:
                     conn.execute(
                         "ALTER TABLE servers ADD COLUMN distro TEXT NOT NULL DEFAULT 'auto'"
                     )
+                if "group_name" not in cols:
+                    conn.execute(
+                        "ALTER TABLE servers ADD COLUMN group_name TEXT NOT NULL DEFAULT 'General'"
+                    )
+                if "autoremove" not in cols:
+                    conn.execute(
+                        "ALTER TABLE servers ADD COLUMN autoremove INTEGER NOT NULL DEFAULT 0"
+                    )
+                now = _now_str()
+                conn.execute(
+                    "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?, ?)",
+                    ("General", now),
+                )
+                existing_groups = conn.execute(
+                    "SELECT DISTINCT group_name FROM servers WHERE TRIM(group_name) <> ''"
+                ).fetchall()
+                for row in existing_groups:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?, ?)",
+                        (str(row["group_name"]).strip(), now),
+                    )
 
     @staticmethod
     def _row_to_server(row: sqlite3.Row) -> ServerTarget:
@@ -111,11 +141,14 @@ class DatabaseStore:
         except ValueError:
             distro_key = "auto"
 
+        group_name = str(row["group_name"] or "").strip() or "General"
         return ServerTarget(
             id=int(row["id"]),
             alias=str(row["alias"]),
             sudo_password=unprotect_secret(enc_blob),
             distro=distro_key,
+            group_name=group_name,
+            autoremove=bool(row["autoremove"]),
             enabled=bool(row["enabled"]),
             notes=str(row["notes"] or ""),
             last_run_at=str(row["last_run_at"] or ""),
@@ -145,15 +178,114 @@ class DatabaseStore:
             output_log=str(row["output_log"] or "") if include_output else "",
         )
 
-    def list_servers(self, only_enabled: bool = False) -> list[ServerTarget]:
-        """Return saved servers ordered by creation order."""
-        sql = "SELECT * FROM servers"
+    def list_servers(
+        self,
+        only_enabled: bool = False,
+        group_name: str | None = None,
+    ) -> list[ServerTarget]:
+        """Return saved servers ordered by creation order, optionally filtered."""
+        clauses: list[str] = []
+        params: list[object] = []
         if only_enabled:
-            sql += " WHERE enabled = 1"
+            clauses.append("enabled = 1")
+        if group_name and group_name.strip():
+            clauses.append("LOWER(group_name) = LOWER(?)")
+            params.append(group_name.strip())
+
+        sql = "SELECT * FROM servers"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY id ASC"
         with closing(self._connect()) as conn:
-            rows = conn.execute(sql).fetchall()
+            rows = conn.execute(sql, tuple(params)).fetchall()
         return [self._row_to_server(r) for r in rows]
+
+    def list_groups(self) -> list[str]:
+        """Return all configured group names sorted alphabetically."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT name FROM groups ORDER BY name COLLATE NOCASE ASC"
+            ).fetchall()
+        return [str(r["name"]) for r in rows if str(r["name"] or "").strip()]
+
+    def list_group_counts(self) -> list[tuple[str, int]]:
+        """Return (group_name, server_count) pairs for all groups."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT g.name AS name, COUNT(s.id) AS cnt
+                FROM groups g
+                LEFT JOIN servers s ON LOWER(s.group_name) = LOWER(g.name)
+                GROUP BY g.id, g.name
+                ORDER BY g.name COLLATE NOCASE ASC
+                """
+            ).fetchall()
+        return [(str(r["name"]), int(r["cnt"])) for r in rows]
+
+    def add_group(self, name: str) -> str:
+        """Create a new server group."""
+        clean = (name or "").strip()
+        if not clean:
+            raise ValueError("Group name is required.")
+        if clean.lower() == "all groups":
+            raise ValueError("'All Groups' is a reserved filter name.")
+
+        with closing(self._connect()) as conn:
+            try:
+                with conn:
+                    conn.execute(
+                        "INSERT INTO groups (name, created_at) VALUES (?, ?)",
+                        (clean, _now_str()),
+                    )
+                    return clean
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(f"Group '{clean}' already exists.") from exc
+
+    def rename_group(self, old_name: str, new_name: str) -> None:
+        """Rename a non-default group and update all matching servers atomically."""
+        old_clean = (old_name or "").strip()
+        new_clean = (new_name or "").strip()
+        if old_clean.lower() == "general":
+            raise ValueError("The default 'General' group cannot be renamed.")
+        if not new_clean:
+            raise ValueError("New group name is required.")
+        if new_clean.lower() == "all groups":
+            raise ValueError("'All Groups' is a reserved filter name.")
+
+        with closing(self._connect()) as conn:
+            try:
+                with conn:
+                    cur = conn.execute(
+                        "UPDATE groups SET name = ? WHERE LOWER(name) = LOWER(?)",
+                        (new_clean, old_clean),
+                    )
+                    if cur.rowcount == 0:
+                        raise ValueError(f"Group '{old_clean}' was not found.")
+                    conn.execute(
+                        "UPDATE servers SET group_name = ? WHERE LOWER(group_name) = LOWER(?)",
+                        (new_clean, old_clean),
+                    )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(f"Group '{new_clean}' already exists.") from exc
+
+    def delete_group(self, name: str) -> int:
+        """Delete a non-default group and move its servers to 'General'."""
+        clean = (name or "").strip()
+        if clean.lower() == "general":
+            raise ValueError("The default 'General' group cannot be deleted.")
+
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute(
+                    "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?, ?)",
+                    ("General", _now_str()),
+                )
+                srv_cur = conn.execute(
+                    "UPDATE servers SET group_name = 'General' WHERE LOWER(group_name) = LOWER(?)",
+                    (clean,),
+                )
+                conn.execute("DELETE FROM groups WHERE LOWER(name) = LOWER(?)", (clean,))
+                return int(srv_cur.rowcount)
 
     def add_server(
         self,
@@ -162,23 +294,40 @@ class DatabaseStore:
         enabled: bool = True,
         notes: str = "",
         distro: str = "auto",
+        group_name: str = "General",
+        autoremove: bool = False,
     ) -> int:
         """Insert a new server with DPAPI-encrypted sudo password."""
         clean_alias = alias.strip()
         if not clean_alias:
             raise ValueError("SSH alias is required.")
 
+        clean_group = (group_name or "").strip() or "General"
         distro_key = get_distro(distro).key
         enc_blob = sqlite3.Binary(protect_secret(sudo_password))
         with closing(self._connect()) as conn:
             try:
                 with conn:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?, ?)",
+                        (clean_group, _now_str()),
+                    )
                     cur = conn.execute(
                         """
-                        INSERT INTO servers (alias, sudo_password_enc, distro, enabled, notes, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?)
+                        INSERT INTO servers (
+                            alias, sudo_password_enc, distro, group_name, autoremove, enabled, notes, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (clean_alias, enc_blob, distro_key, 1 if enabled else 0, notes.strip(), _now_str()),
+                        (
+                            clean_alias,
+                            enc_blob,
+                            distro_key,
+                            clean_group,
+                            1 if autoremove else 0,
+                            1 if enabled else 0,
+                            notes.strip(),
+                            _now_str(),
+                        ),
                     )
                     return int(cur.lastrowid)
             except sqlite3.IntegrityError as exc:
@@ -192,34 +341,59 @@ class DatabaseStore:
         enabled: bool,
         notes: str = "",
         distro: str = "auto",
+        group_name: str = "General",
+        autoremove: bool = False,
     ) -> None:
         """Update server fields; preserve existing password if sudo_password is None."""
         clean_alias = alias.strip()
         if not clean_alias:
             raise ValueError("SSH alias is required.")
 
+        clean_group = (group_name or "").strip() or "General"
         distro_key = get_distro(distro).key
         with closing(self._connect()) as conn:
             try:
                 with conn:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?, ?)",
+                        (clean_group, _now_str()),
+                    )
                     if sudo_password is None:
                         conn.execute(
                             """
                             UPDATE servers
-                            SET alias = ?, distro = ?, enabled = ?, notes = ?
+                            SET alias = ?, distro = ?, group_name = ?, autoremove = ?, enabled = ?, notes = ?
                             WHERE id = ?
                             """,
-                            (clean_alias, distro_key, 1 if enabled else 0, notes.strip(), server_id),
+                            (
+                                clean_alias,
+                                distro_key,
+                                clean_group,
+                                1 if autoremove else 0,
+                                1 if enabled else 0,
+                                notes.strip(),
+                                server_id,
+                            ),
                         )
                     else:
                         enc_blob = sqlite3.Binary(protect_secret(sudo_password))
                         conn.execute(
                             """
                             UPDATE servers
-                            SET alias = ?, sudo_password_enc = ?, distro = ?, enabled = ?, notes = ?
+                            SET alias = ?, sudo_password_enc = ?, distro = ?, group_name = ?,
+                                autoremove = ?, enabled = ?, notes = ?
                             WHERE id = ?
                             """,
-                            (clean_alias, enc_blob, distro_key, 1 if enabled else 0, notes.strip(), server_id),
+                            (
+                                clean_alias,
+                                enc_blob,
+                                distro_key,
+                                clean_group,
+                                1 if autoremove else 0,
+                                1 if enabled else 0,
+                                notes.strip(),
+                                server_id,
+                            ),
                         )
             except sqlite3.IntegrityError as exc:
                 raise ValueError(f"Server alias '{clean_alias}' already exists.") from exc
@@ -367,3 +541,112 @@ class DatabaseStore:
         with closing(self._connect()) as conn:
             rows = conn.execute("SELECT DISTINCT alias FROM run_logs ORDER BY alias ASC").fetchall()
         return [str(r["alias"]) for r in rows]
+
+    def _query_full_logs(self, alias: str | None = None, limit: int = 1000) -> list[RunLogEntry]:
+        bounded_limit = max(1, min(int(limit), 5000))
+        with closing(self._connect()) as conn:
+            if alias and alias.strip():
+                rows = conn.execute(
+                    "SELECT * FROM run_logs WHERE alias = ? ORDER BY id DESC LIMIT ?",
+                    (alias.strip(), bounded_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM run_logs ORDER BY id DESC LIMIT ?",
+                    (bounded_limit,),
+                ).fetchall()
+        return [self._row_to_log(r, include_output=True) for r in rows]
+
+    def prune_logs_older_than(self, days: int) -> int:
+        """Delete run logs older than N days and reclaim SQLite space if rows were removed."""
+        if days < 0:
+            raise ValueError("Retention days must be 0 or greater.")
+        cutoff = (datetime.now() - timedelta(days=int(days))).strftime("%Y-%m-%d %H:%M:%S")
+        with closing(self._connect()) as conn:
+            with conn:
+                cur = conn.execute("DELETE FROM run_logs WHERE started_at < ?", (cutoff,))
+                deleted = int(cur.rowcount)
+        if deleted > 0:
+            with closing(self._connect()) as vac_conn:
+                vac_conn.isolation_level = None
+                vac_conn.execute("VACUUM")
+        return deleted
+
+    def export_logs_csv(
+        self,
+        dest_path: Path,
+        alias: str | None = None,
+        limit: int = 1000,
+    ) -> int:
+        """Export run logs to a UTF-8 CSV file and return the exported row count."""
+        entries = self._query_full_logs(alias=alias, limit=limit)
+        out = Path(dest_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(
+                [
+                    "id",
+                    "batch_id",
+                    "alias",
+                    "action",
+                    "started_at",
+                    "finished_at",
+                    "duration_sec",
+                    "status",
+                    "success",
+                    "updates_found",
+                    "upgraded",
+                    "reboot_required",
+                    "reboot_packages",
+                    "error_message",
+                    "output_log",
+                ]
+            )
+            for e in entries:
+                writer.writerow(
+                    [
+                        e.id,
+                        e.batch_id,
+                        e.alias,
+                        e.action,
+                        e.started_at,
+                        e.finished_at,
+                        e.duration_sec,
+                        e.status,
+                        int(e.success),
+                        e.updates_found,
+                        int(e.upgraded),
+                        int(e.reboot_required),
+                        ", ".join(e.reboot_packages),
+                        e.error_message,
+                        e.output_log,
+                    ]
+                )
+        return len(entries)
+
+    def export_logs_txt(
+        self,
+        dest_path: Path,
+        alias: str | None = None,
+        limit: int = 1000,
+    ) -> int:
+        """Export run logs to a human-readable UTF-8 text report."""
+        entries = self._query_full_logs(alias=alias, limit=limit)
+        out = Path(dest_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        blocks: list[str] = []
+        for e in entries:
+            header = [
+                f"=== Run #{e.id} | {e.alias} | {e.action.upper()} | {e.status} ===",
+                f"Started: {e.started_at} | Finished: {e.finished_at} | Duration: {e.duration_sec:.2f}s",
+                f"Updates: {e.updates_found} | Reboot Required: {'YES' if e.reboot_required else 'No'}",
+            ]
+            if e.reboot_packages:
+                header.append(f"Reboot Packages: {', '.join(e.reboot_packages)}")
+            if e.error_message:
+                header.append(f"Error: {e.error_message}")
+            header.append(e.output_log.rstrip() if e.output_log else "(no output)")
+            blocks.append("\n".join(header))
+        out.write_text("\n\n".join(blocks) + ("\n" if blocks else ""), encoding="utf-8")
+        return len(entries)
