@@ -24,7 +24,7 @@ A lightweight Windows desktop application (Tkinter + SQLite + Windows OpenSSH) t
 
 1. Clone the repository:
    ```bash
-   git clone <your-repo-url>
+   git clone https://github.com/el7ossiney/SSH-Server-Updater.git
    cd SSH-Server-Updater
    ```
 2. Launch the app by double-clicking **`Launch-SSH-Updater.vbs`** (no console window) or **`run.bat`**, or run:
