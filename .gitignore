@@ -1,0 +1,32 @@
+# Local environment and secrets
+.env
+.env.local
+.env.*.local
+
+# SQLite databases and local state
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+servers.json
+known_hosts
+
+# Python virtual environments and bytecode
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Windows shortcuts and logs
+*.lnk
+*.log
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

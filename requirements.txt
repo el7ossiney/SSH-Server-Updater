@@ -1,0 +1,2 @@
+# Uses Python standard library (tkinter, subprocess) and Windows built-in OpenSSH (ssh.exe).
+# No external pip packages required.
