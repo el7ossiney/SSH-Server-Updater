@@ -23,15 +23,20 @@ A modern, cross-platform desktop & CLI updater (Tkinter + SQLite + OpenSSH) for 
 
 ## Quick Start
 
-1. Download the binary for your OS from [Releases](https://github.com/el7ossiney/SSH-Server-Updater/releases), or clone the repository:
+1. **Windows**: Download **`SSH-Server-Updater-Setup.exe`** from [Releases](https://github.com/el7ossiney/SSH-Server-Updater/releases) to install into `C:\Program Files\SSH Server Updater` (with Start Menu & Desktop shortcuts), or clone the repository for any OS:
    ```bash
    git clone https://github.com/el7ossiney/SSH-Server-Updater.git
    cd SSH-Server-Updater
    ```
 2. Launch the desktop app:
-   - Windows: double-click **`Launch-SSH-Updater.vbs`** or **`run.bat`**, or run `python main.py`
-   - Linux / macOS: `python3 main.py`
-3. Click **Import SSH Config** (or **+ Add Server**) to save your SSH aliases and optional `sudo` passwords into `updater.db`.
+   - Windows: launch **SSH Server Updater** from the Start Menu / Desktop (or from source via **`Launch-SSH-Updater.vbs`**, **`run.bat`**, or `python main.py`)
+   - Linux / macOS: run the downloaded binary or `python3 main.py`
+3. Click **Import SSH Config** (or **+ Add Server**) to save your SSH aliases and optional `sudo` passwords into `updater.db`:
+   - Installed/packaged app data folder:
+     - Windows: `%LOCALAPPDATA%\SSH-Server-Updater\updater.db`
+     - macOS: `~/Library/Application Support/SSH-Server-Updater/updater.db`
+     - Linux: `~/.local/share/ssh-server-updater/updater.db`
+   - Running from source: `./updater.db` in the repository directory (or override any mode with `SSH_UPDATER_DATA_DIR`).
 
 ## Headless CLI Usage (Task Scheduler / Cron)
 
@@ -50,12 +55,12 @@ Works identically with the compiled executable (`SSH-Server-Updater.exe --headle
 
 ## Windows SmartScreen & Code Signing
 
-The Windows `.exe` is built automatically on GitHub Actions without a commercial code-signing certificate, so Windows Defender SmartScreen will show *"Windows protected your PC"* until the binary is signed with a trusted certificate (or builds reputation):
+The Windows installer (`SSH-Server-Updater-Setup.exe`) is built automatically on GitHub Actions without a commercial code-signing certificate, so Windows Defender SmartScreen will show *"Windows protected your PC"* until the binary is signed with a trusted certificate (or builds reputation):
 
 1. Click **More info** -> **Run anyway**, **or** run directly from source with `python main.py` (never triggers SmartScreen).
-2. Verify the downloaded binary against `SHA256SUMS.txt` attached to every release:
+2. Verify the downloaded installer against `SHA256SUMS.txt` attached to every release:
    ```powershell
-   Get-FileHash .\SSH-Server-Updater.exe -Algorithm SHA256
+   Get-FileHash .\SSH-Server-Updater-Setup.exe -Algorithm SHA256
    ```
 
 ## Project Structure
@@ -65,6 +70,9 @@ SSH-Server-Updater/
 ├── main.py                      # Single entry point (GUI or --headless CLI)
 ├── assets/
 │   └── app.ico                  # Desktop application icon
+├── installer/
+│   └── windows/
+│       └── SSH-Server-Updater.iss # Inno Setup Windows installer script
 ├── ssh_updater/
 │   ├── __init__.py              # Version & path helpers
 │   ├── domain/

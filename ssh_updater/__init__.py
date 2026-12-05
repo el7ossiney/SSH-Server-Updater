@@ -2,16 +2,35 @@
 
 from __future__ import annotations
 
-import sys
+import os
 from pathlib import Path
+import sys
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 
 
 def resolve_app_dir() -> Path:
-    """Resolve the application root directory for runtime data files."""
+    """Resolve the application root directory (bundled executable folder or workspace root)."""
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def resolve_data_dir() -> Path:
+    """Resolve the writable user data directory for updater.db and runtime config."""
+    override = os.environ.get("SSH_UPDATER_DATA_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+
+    if getattr(sys, "frozen", False):
+        if sys.platform == "win32":
+            base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+            return base / "SSH-Server-Updater"
+        if sys.platform == "darwin":
+            return Path.home() / "Library" / "Application Support" / "SSH-Server-Updater"
+        base = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+        return base / "ssh-server-updater"
+
     return Path(__file__).resolve().parent.parent
 
 

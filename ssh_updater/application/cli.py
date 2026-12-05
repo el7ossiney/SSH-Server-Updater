@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 import threading
 
-from ssh_updater import resolve_app_dir
+from ssh_updater import resolve_data_dir
 from ssh_updater.application.batch_runner import resolve_run_status, run_batch
 from ssh_updater.infrastructure.db_store import DatabaseStore
 from ssh_updater.domain.models import ServerRunResult
@@ -14,7 +14,7 @@ from ssh_updater.infrastructure.ssh_runner import SshAliasRunner
 
 
 def _default_db_path() -> Path:
-    return resolve_app_dir() / "updater.db"
+    return resolve_data_dir() / "updater.db"
 
 
 def build_parser() -> argparse.ArgumentParser:

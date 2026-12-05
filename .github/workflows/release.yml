@@ -18,7 +18,7 @@ jobs:
           - os: windows-latest
             artifact_name: windows
             binary_name: SSH-Server-Updater
-            asset_file: dist/SSH-Server-Updater.exe
+            asset_file: dist/SSH-Server-Updater-Setup.exe
             add_data: "assets/app.ico;assets"
           - os: ubuntu-latest
             artifact_name: linux
@@ -53,9 +53,16 @@ jobs:
       - name: Install PyInstaller
         run: python3 -m pip install --upgrade pip pyinstaller
 
-      - name: Build Windows executable
+      - name: Build Windows executable & Inno Setup installer
         if: matrix.os == 'windows-latest'
-        run: pyinstaller --noconfirm --onefile --windowed --icon assets/app.ico --add-data "${{ matrix.add_data }}" --name "${{ matrix.binary_name }}" main.py
+        shell: pwsh
+        run: |
+          $ver = python -c "import ssh_updater; print(ssh_updater.APP_VERSION)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pyinstaller --noconfirm --onedir --windowed --icon assets/app.ico --add-data "${{ matrix.add_data }}" --name "${{ matrix.binary_name }}" main.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          iscc.exe "/DMyAppVersion=$ver" installer/windows/SSH-Server-Updater.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Linux / macOS executable
         if: matrix.os != 'windows-latest'

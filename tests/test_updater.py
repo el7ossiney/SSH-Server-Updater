@@ -3,15 +3,19 @@
 from datetime import datetime, timedelta
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import urllib.error
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from ssh_updater import resolve_data_dir
 
 from ssh_updater.application.cli import run_cli
 from ssh_updater.domain.distros import (
@@ -1382,6 +1386,53 @@ class TestV20Features(unittest.TestCase):
                 runner=runner_fail,
             )
             self.assertEqual(code_fail, 1)
+
+    def test_resolve_data_dir_source_frozen_and_env_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Source mode without override -> repository root
+            with patch.dict(os.environ, {"SSH_UPDATER_DATA_DIR": ""}, clear=False):
+                with patch.object(sys, "frozen", False, create=True):
+                    self.assertEqual(resolve_data_dir(), Path(__file__).resolve().parent.parent)
+
+            # 2. Explicit environment variable override
+            custom_dir = Path(tmp) / "custom-data"
+            with patch.dict(os.environ, {"SSH_UPDATER_DATA_DIR": str(custom_dir)}, clear=False):
+                self.assertEqual(resolve_data_dir(), custom_dir)
+
+            # 3. Frozen Windows -> %LOCALAPPDATA%/SSH-Server-Updater
+            fake_local = Path(tmp) / "LocalAppData"
+            with patch.dict(
+                os.environ,
+                {"SSH_UPDATER_DATA_DIR": "", "LOCALAPPDATA": str(fake_local)},
+                clear=False,
+            ):
+                with patch.object(sys, "frozen", True, create=True), patch.object(
+                    sys, "platform", "win32"
+                ):
+                    self.assertEqual(resolve_data_dir(), fake_local / "SSH-Server-Updater")
+
+            # 4. Frozen macOS -> ~/Library/Application Support/SSH-Server-Updater
+            fake_home = Path(tmp) / "mac-home"
+            with patch.dict(os.environ, {"SSH_UPDATER_DATA_DIR": ""}, clear=False):
+                with patch.object(sys, "frozen", True, create=True), patch.object(
+                    sys, "platform", "darwin"
+                ), patch.object(Path, "home", return_value=fake_home):
+                    self.assertEqual(
+                        resolve_data_dir(),
+                        fake_home / "Library" / "Application Support" / "SSH-Server-Updater",
+                    )
+
+            # 5. Frozen Linux -> $XDG_DATA_HOME/ssh-server-updater
+            fake_xdg = Path(tmp) / "xdg-data"
+            with patch.dict(
+                os.environ,
+                {"SSH_UPDATER_DATA_DIR": "", "XDG_DATA_HOME": str(fake_xdg)},
+                clear=False,
+            ):
+                with patch.object(sys, "frozen", True, create=True), patch.object(
+                    sys, "platform", "linux"
+                ):
+                    self.assertEqual(resolve_data_dir(), fake_xdg / "ssh-server-updater")
 
 
 if __name__ == "__main__":

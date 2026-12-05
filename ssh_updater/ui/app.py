@@ -10,7 +10,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 import webbrowser
 
-from ssh_updater import APP_VERSION, resolve_app_dir, resource_path
+from ssh_updater import APP_VERSION, resolve_app_dir, resolve_data_dir, resource_path
 from ssh_updater.application.batch_runner import run_batch
 from ssh_updater.application.cli import run_cli
 from ssh_updater.infrastructure.db_store import DatabaseStore
@@ -62,8 +62,9 @@ from ssh_updater.ui.theme import (
 
 
 APP_DIR = resolve_app_dir()
-ENV_PATH = APP_DIR / ".env"
-DB_PATH = APP_DIR / "updater.db"
+DATA_DIR = resolve_data_dir()
+ENV_PATH = DATA_DIR / ".env"
+DB_PATH = DATA_DIR / "updater.db"
 
 
 def _now_str() -> str:
@@ -1634,13 +1635,15 @@ class SshUpdaterApp:
 
 def create_app(
     auto_start: bool = True,
-    env_path: Path = ENV_PATH,
-    db_path: Path = DB_PATH,
+    env_path: Path | None = None,
+    db_path: Path | None = None,
 ) -> tk.Tk:
     """Create and configure the Tkinter root window."""
     enable_dpi_awareness()
     root = tk.Tk()
-    root._app = SshUpdaterApp(root, auto_start=auto_start, env_path=env_path, db_path=db_path)
+    resolved_env = ENV_PATH if env_path is None else env_path
+    resolved_db = DB_PATH if db_path is None else db_path
+    root._app = SshUpdaterApp(root, auto_start=auto_start, env_path=resolved_env, db_path=resolved_db)
     return root
 
 
