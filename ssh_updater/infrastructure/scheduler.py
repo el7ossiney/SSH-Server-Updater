@@ -12,6 +12,9 @@ from typing import Any, Callable
 
 from ssh_updater import resolve_app_dir
 
+DEFAULT_UPDATE_TASK_NAME = "SSHServerUpdater"
+DEFAULT_HEALTH_TASK_NAME = "SSHServerUpdater-Health"
+
 _VALID_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _VALID_TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _VALID_CADENCES = ("daily", "weekly", "hourly")
@@ -28,9 +31,9 @@ _WEEKDAY_TO_CRON = {
 
 @dataclass(frozen=True)
 class ScheduleSpec:
-    """Configuration for a scheduled headless update or check run."""
+    """Configuration for a scheduled headless update, check, or health-alert run."""
 
-    name: str = "SSHServerUpdater"
+    name: str = DEFAULT_UPDATE_TASK_NAME
     cadence: str = "daily"
     time_hhmm: str = "03:00"
     weekday: str = "SUN"
@@ -40,6 +43,7 @@ class ScheduleSpec:
     canary: bool = False
     stop_on_error: bool = False
     notify: bool = True
+    health_check: bool = False
 
 
 def validate_schedule_name(name: str) -> str:
@@ -74,14 +78,17 @@ def validate_weekday(weekday: str) -> str:
 def build_headless_args(spec: ScheduleSpec) -> list[str]:
     """Build headless CLI flags matching ScheduleSpec."""
     args = ["--headless"]
-    if spec.check_only:
-        args.append("--check-only")
-    if spec.security_only:
-        args.append("--security-only")
-    if spec.canary:
-        args.append("--canary")
-    if spec.stop_on_error:
-        args.append("--stop-on-error")
+    if spec.health_check:
+        args.append("--health-check")
+    else:
+        if spec.check_only:
+            args.append("--check-only")
+        if spec.security_only:
+            args.append("--security-only")
+        if spec.canary:
+            args.append("--canary")
+        if spec.stop_on_error:
+            args.append("--stop-on-error")
     if spec.notify:
         args.append("--notify")
     clean_group = (spec.group or "").strip()

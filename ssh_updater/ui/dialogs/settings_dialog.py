@@ -10,6 +10,11 @@ from ssh_updater.domain.maintenance import (
     load_maintenance_window,
     save_maintenance_window,
 )
+from ssh_updater.domain.ssh_config import (
+    SshRuntimeSettings,
+    load_ssh_runtime_settings,
+    save_ssh_runtime_settings,
+)
 from ssh_updater.infrastructure.db_store import DatabaseStore
 from ssh_updater.infrastructure.notifier import (
     WEBHOOK_TYPES,
@@ -61,6 +66,10 @@ class SettingsDialog(tk.Toplevel):
             day: tk.BooleanVar(value=(day in maint.days)) for day in WEEKDAYS
         }
 
+        ssh_cfg = load_ssh_runtime_settings(db)
+        self.var_ssh_timeout = tk.StringVar(value=str(ssh_cfg.connect_timeout))
+        self.var_ssh_retries = tk.StringVar(value=str(ssh_cfg.max_retries))
+
         self.title("Settings")
         self.configure(bg=BG_SURFACE)
         self.resizable(False, False)
@@ -74,21 +83,30 @@ class SettingsDialog(tk.Toplevel):
         center_dialog(self, parent)
 
     def _build_dialog(self) -> None:
-        body = tk.Frame(self, bg=BG_SURFACE, padx=22, pady=18)
-        body.pack(fill="both", expand=True)
-        body.grid_columnconfigure(0, weight=1)
+        outer = tk.Frame(self, bg=BG_SURFACE, padx=22, pady=18)
+        outer.pack(fill="both", expand=True)
+        outer.grid_columnconfigure(0, weight=1)
+        outer.grid_columnconfigure(1, weight=1)
+
+        left_col = tk.Frame(outer, bg=BG_SURFACE)
+        left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 18))
+        left_col.grid_columnconfigure(0, weight=1)
+
+        right_col = tk.Frame(outer, bg=BG_SURFACE)
+        right_col.grid(row=0, column=1, sticky="nsew")
+        right_col.grid_columnconfigure(0, weight=1)
 
         tk.Label(
-            body,
+            left_col,
             text="Notifications & Alerts",
             bg=BG_SURFACE,
             fg=FG_PRIMARY,
             font=FONT_SECTION,
             anchor="w",
-        ).grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+        ).grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
 
         tk.Checkbutton(
-            body,
+            left_col,
             text="Show OS desktop notification when batch finishes",
             variable=self.var_desktop,
             bg=BG_SURFACE,
@@ -97,11 +115,11 @@ class SettingsDialog(tk.Toplevel):
             activebackground=BG_SURFACE,
             activeforeground=FG_PRIMARY,
             font=FONT_UI,
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 6))
 
         tk.Checkbutton(
-            body,
-            text="Notify only on failures or reboot required",
+            left_col,
+            text="Notify only on failures or alert thresholds",
             variable=self.var_only_alert,
             bg=BG_SURFACE,
             fg=FG_PRIMARY,
@@ -109,24 +127,24 @@ class SettingsDialog(tk.Toplevel):
             activebackground=BG_SURFACE,
             activeforeground=FG_PRIMARY,
             font=FONT_UI,
-        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(0, 12))
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(0, 10))
 
-        tk.Label(body, text="Webhook Provider", bg=BG_SURFACE, fg=FG_MUTED, font=FONT_SMALL, anchor="w").grid(
+        tk.Label(left_col, text="Webhook Provider", bg=BG_SURFACE, fg=FG_MUTED, font=FONT_SMALL, anchor="w").grid(
             row=3, column=0, columnspan=2, sticky="ew", pady=(0, 4)
         )
         self.combo_type = ttk.Combobox(
-            body,
+            left_col,
             textvariable=self.var_webhook_type,
             values=list(WEBHOOK_TYPES),
             state="readonly",
             style="Modern.TCombobox",
-            width=36,
+            width=34,
         )
         self.combo_type.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 10))
         self.combo_type.bind("<<ComboboxSelected>>", lambda _e: self._sync_fields())
 
         self.lbl_url = tk.Label(
-            body,
+            left_col,
             text="Webhook URL (Discord/Slack) or Telegram Bot Token",
             bg=BG_SURFACE,
             fg=FG_MUTED,
@@ -135,11 +153,11 @@ class SettingsDialog(tk.Toplevel):
         )
         self.lbl_url.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(0, 4))
 
-        self.entry_url = make_entry(body, self.var_webhook_url, show="•", width=34)
+        self.entry_url = make_entry(left_col, self.var_webhook_url, show="•", width=30)
         self.entry_url.grid(row=6, column=0, sticky="ew", ipady=4, padx=(0, 8), pady=(0, 10))
 
         self.chk_show_url = tk.Checkbutton(
-            body,
+            left_col,
             text="Show",
             variable=self.var_show_url,
             command=lambda: self.entry_url.configure(show="" if self.var_show_url.get() else "•"),
@@ -153,7 +171,7 @@ class SettingsDialog(tk.Toplevel):
         self.chk_show_url.grid(row=6, column=1, sticky="w", pady=(0, 10))
 
         self.lbl_chat = tk.Label(
-            body,
+            left_col,
             text="Telegram Chat ID",
             bg=BG_SURFACE,
             fg=FG_MUTED,
@@ -162,34 +180,56 @@ class SettingsDialog(tk.Toplevel):
         )
         self.lbl_chat.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(0, 4))
 
-        self.entry_chat = make_entry(body, self.var_chat_id, width=38)
-        self.entry_chat.grid(row=8, column=0, columnspan=2, sticky="ew", ipady=4, pady=(0, 16))
+        self.entry_chat = make_entry(left_col, self.var_chat_id, width=34)
+        self.entry_chat.grid(row=8, column=0, columnspan=2, sticky="ew", ipady=4, pady=(0, 12))
 
-        btn_bar = tk.Frame(body, bg=BG_SURFACE)
-        btn_bar.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(0, 14))
-
-        make_button(btn_bar, "Send Test", self._on_test, variant="secondary", padx=12, pady=6).pack(
-            side="left"
-        )
-        make_button(btn_bar, "Save", self._on_save, variant="primary", padx=16, pady=6).pack(
-            side="right"
-        )
-        make_button(btn_bar, "Cancel", self.destroy, variant="secondary", padx=14, pady=6).pack(
-            side="right", padx=(0, 8)
+        make_button(left_col, "Send Test Alert", self._on_test, variant="secondary", padx=12, pady=6).grid(
+            row=9, column=0, sticky="w"
         )
 
-        tk.Frame(body, bg=BORDER, height=1).grid(row=10, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        # Right column: SSH Connection + Maintenance Window + Profile Backup
         tk.Label(
-            body,
+            right_col,
+            text="SSH Connection",
+            bg=BG_SURFACE,
+            fg=FG_PRIMARY,
+            font=FONT_SECTION,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="ew", pady=(0, 8))
+
+        ssh_row = tk.Frame(right_col, bg=BG_SURFACE)
+        ssh_row.grid(row=1, column=0, sticky="ew", pady=(0, 14))
+        tk.Label(ssh_row, text="Connect Timeout (5-60s):", bg=BG_SURFACE, fg=FG_MUTED, font=FONT_SMALL).pack(
+            side="left", padx=(0, 6)
+        )
+        self.entry_ssh_timeout = make_entry(ssh_row, self.var_ssh_timeout, width=6)
+        self.entry_ssh_timeout.pack(side="left", ipady=3, padx=(0, 14))
+
+        tk.Label(ssh_row, text="Transient Retries (0-2):", bg=BG_SURFACE, fg=FG_MUTED, font=FONT_SMALL).pack(
+            side="left", padx=(0, 6)
+        )
+        self.combo_ssh_retries = ttk.Combobox(
+            ssh_row,
+            textvariable=self.var_ssh_retries,
+            values=("0", "1", "2"),
+            state="readonly",
+            style="Modern.TCombobox",
+            width=4,
+        )
+        self.combo_ssh_retries.pack(side="left")
+
+        tk.Frame(right_col, bg=BORDER, height=1).grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        tk.Label(
+            right_col,
             text="Maintenance Window (Auto/Headless Safety)",
             bg=BG_SURFACE,
             fg=FG_PRIMARY,
             font=FONT_SECTION,
             anchor="w",
-        ).grid(row=11, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        ).grid(row=3, column=0, sticky="ew", pady=(0, 6))
 
         tk.Checkbutton(
-            body,
+            right_col,
             text="Only allow automatic updates inside maintenance window",
             variable=self.var_maint_enabled,
             bg=BG_SURFACE,
@@ -198,10 +238,10 @@ class SettingsDialog(tk.Toplevel):
             activebackground=BG_SURFACE,
             activeforeground=FG_PRIMARY,
             font=FONT_UI,
-        ).grid(row=12, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        ).grid(row=4, column=0, sticky="w", pady=(0, 8))
 
-        times_row = tk.Frame(body, bg=BG_SURFACE)
-        times_row.grid(row=13, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        times_row = tk.Frame(right_col, bg=BG_SURFACE)
+        times_row.grid(row=5, column=0, sticky="ew", pady=(0, 8))
         tk.Label(times_row, text="Start (HH:MM):", bg=BG_SURFACE, fg=FG_MUTED, font=FONT_SMALL).pack(
             side="left", padx=(0, 6)
         )
@@ -211,8 +251,8 @@ class SettingsDialog(tk.Toplevel):
         )
         make_entry(times_row, self.var_maint_end, width=8).pack(side="left", ipady=3)
 
-        days_row = tk.Frame(body, bg=BG_SURFACE)
-        days_row.grid(row=14, column=0, columnspan=2, sticky="w", pady=(0, 14))
+        days_row = tk.Frame(right_col, bg=BG_SURFACE)
+        days_row.grid(row=6, column=0, sticky="w", pady=(0, 14))
         for day in WEEKDAYS:
             tk.Checkbutton(
                 days_row,
@@ -226,18 +266,18 @@ class SettingsDialog(tk.Toplevel):
                 font=FONT_SMALL,
             ).pack(side="left", padx=(0, 4))
 
-        tk.Frame(body, bg=BORDER, height=1).grid(row=15, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        tk.Frame(right_col, bg=BORDER, height=1).grid(row=7, column=0, sticky="ew", pady=(0, 10))
         tk.Label(
-            body,
+            right_col,
             text="Profile Backup & Restore (No Passwords)",
             bg=BG_SURFACE,
             fg=FG_PRIMARY,
             font=FONT_SECTION,
             anchor="w",
-        ).grid(row=16, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        ).grid(row=8, column=0, sticky="ew", pady=(0, 8))
 
-        backup_bar = tk.Frame(body, bg=BG_SURFACE)
-        backup_bar.grid(row=17, column=0, columnspan=2, sticky="ew")
+        backup_bar = tk.Frame(right_col, bg=BG_SURFACE)
+        backup_bar.grid(row=9, column=0, sticky="ew")
         make_button(
             backup_bar,
             "Export Profile (JSON)",
@@ -254,6 +294,17 @@ class SettingsDialog(tk.Toplevel):
             padx=12,
             pady=6,
         ).pack(side="left")
+
+        tk.Frame(outer, bg=BORDER, height=1).grid(row=1, column=0, columnspan=2, sticky="ew", pady=(14, 12))
+        btn_bar = tk.Frame(outer, bg=BG_SURFACE)
+        btn_bar.grid(row=2, column=0, columnspan=2, sticky="ew")
+
+        make_button(btn_bar, "Save", self._on_save, variant="primary", padx=16, pady=6).pack(
+            side="right"
+        )
+        make_button(btn_bar, "Cancel", self.destroy, variant="secondary", padx=14, pady=6).pack(
+            side="right", padx=(0, 8)
+        )
 
     def _sync_fields(self) -> None:
         wtype = self.var_webhook_type.get().strip().lower()
@@ -300,6 +351,20 @@ class SettingsDialog(tk.Toplevel):
         except ValueError as exc:
             messagebox.showerror("Invalid Maintenance Window", str(exc), parent=self)
             return
+
+        current_ssh = load_ssh_runtime_settings(self.db)
+        try:
+            ssh_settings = SshRuntimeSettings(
+                connect_timeout=int(self.var_ssh_timeout.get().strip()),
+                max_retries=int(self.var_ssh_retries.get().strip()),
+                retry_delay_sec=current_ssh.retry_delay_sec,
+                server_alive_interval=current_ssh.server_alive_interval,
+            )
+            save_ssh_runtime_settings(self.db, ssh_settings)
+        except ValueError as exc:
+            messagebox.showerror("Invalid SSH Settings", str(exc), parent=self)
+            return
+
         save_notification_config(self.db, self._current_config())
         self.saved = True
         self.destroy()

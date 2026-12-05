@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS servers (
     health_check_cmd TEXT NOT NULL DEFAULT '',
     pre_update_cmd TEXT NOT NULL DEFAULT '',
     exclude_packages TEXT NOT NULL DEFAULT '',
+    tls_endpoints TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
     notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS run_logs (
     reboot_required INTEGER NOT NULL DEFAULT 0,
     reboot_packages TEXT NOT NULL DEFAULT '',
     packages TEXT NOT NULL DEFAULT '',
+    distro TEXT NOT NULL DEFAULT '',
     error_message TEXT NOT NULL DEFAULT '',
     output_log TEXT NOT NULL DEFAULT ''
 );
@@ -75,6 +77,7 @@ _SERVER_MIGRATIONS = (
     ("health_check_cmd", "ALTER TABLE servers ADD COLUMN health_check_cmd TEXT NOT NULL DEFAULT ''"),
     ("pre_update_cmd", "ALTER TABLE servers ADD COLUMN pre_update_cmd TEXT NOT NULL DEFAULT ''"),
     ("exclude_packages", "ALTER TABLE servers ADD COLUMN exclude_packages TEXT NOT NULL DEFAULT ''"),
+    ("tls_endpoints", "ALTER TABLE servers ADD COLUMN tls_endpoints TEXT NOT NULL DEFAULT ''"),
 )
 
 DEFAULT_SNIPPETS = (
@@ -103,6 +106,8 @@ def init_schema(conn: sqlite3.Connection, now_str: str) -> None:
         }
         if "packages" not in log_cols:
             conn.execute("ALTER TABLE run_logs ADD COLUMN packages TEXT NOT NULL DEFAULT ''")
+        if "distro" not in log_cols:
+            conn.execute("ALTER TABLE run_logs ADD COLUMN distro TEXT NOT NULL DEFAULT ''")
 
         conn.execute(
             "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?, ?)",

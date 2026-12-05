@@ -16,6 +16,7 @@ from ssh_updater.infrastructure.log_exporters import (
     export_logs_txt as write_logs_txt,
 )
 from ssh_updater.infrastructure.secret_box import protect_secret, unprotect_secret
+from ssh_updater.infrastructure.ssl_checker import parse_tls_endpoints
 
 
 def _now_str() -> str:
@@ -81,6 +82,9 @@ class DatabaseStore:
             health_check_cmd=str(row["health_check_cmd"] or ""),
             pre_update_cmd=str(row["pre_update_cmd"] or ""),
             exclude_packages=_decode_packages(str(row["exclude_packages"] or "")),
+            tls_endpoints=_decode_packages(
+                str(row["tls_endpoints"] if "tls_endpoints" in row.keys() else "")
+            ),
             enabled=bool(row["enabled"]),
             notes=str(row["notes"] or ""),
             last_run_at=str(row["last_run_at"] or ""),
@@ -107,6 +111,7 @@ class DatabaseStore:
             reboot_required=bool(row["reboot_required"]),
             reboot_packages=_decode_packages(str(row["reboot_packages"] or "")),
             packages=_decode_packages(str(row["packages"] if "packages" in row.keys() else "")),
+            distro=str(row["distro"] if "distro" in row.keys() else ""),
             error_message=str(row["error_message"] or ""),
             output_log=str(row["output_log"] or "") if include_output else "",
         )
@@ -233,6 +238,7 @@ class DatabaseStore:
         health_check_cmd: str = "",
         pre_update_cmd: str = "",
         exclude_packages: list[str] | None = None,
+        tls_endpoints: list[str] | None = None,
     ) -> int:
         """Insert a new server with OS-encrypted sudo password."""
         clean_alias = alias.strip()
@@ -242,6 +248,7 @@ class DatabaseStore:
         clean_group = (group_name or "").strip() or "General"
         distro_key = get_distro(distro).key
         clean_excludes = parse_exclude_packages(exclude_packages)
+        clean_tls = parse_tls_endpoints(tls_endpoints)
         enc_blob = sqlite3.Binary(protect_secret(sudo_password))
         with closing(self._connect()) as conn:
             try:
@@ -255,8 +262,8 @@ class DatabaseStore:
                         INSERT INTO servers (
                             alias, sudo_password_enc, distro, group_name,
                             autoremove, security_only, health_check_cmd, pre_update_cmd,
-                            exclude_packages, enabled, notes, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            exclude_packages, tls_endpoints, enabled, notes, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             clean_alias,
@@ -268,6 +275,7 @@ class DatabaseStore:
                             health_check_cmd.strip(),
                             pre_update_cmd.strip(),
                             _encode_packages(clean_excludes),
+                            _encode_packages(clean_tls),
                             1 if enabled else 0,
                             notes.strip(),
                             _now_str(),
@@ -291,6 +299,7 @@ class DatabaseStore:
         health_check_cmd: str = "",
         pre_update_cmd: str = "",
         exclude_packages: list[str] | None = None,
+        tls_endpoints: list[str] | None = None,
     ) -> None:
         """Update server fields; preserve existing password if sudo_password is None."""
         clean_alias = alias.strip()
@@ -300,6 +309,7 @@ class DatabaseStore:
         clean_group = (group_name or "").strip() or "General"
         distro_key = get_distro(distro).key
         clean_excludes = parse_exclude_packages(exclude_packages)
+        clean_tls = parse_tls_endpoints(tls_endpoints)
         with closing(self._connect()) as conn:
             try:
                 with conn:
@@ -313,7 +323,7 @@ class DatabaseStore:
                             UPDATE servers
                             SET alias = ?, distro = ?, group_name = ?, autoremove = ?,
                                 security_only = ?, health_check_cmd = ?, pre_update_cmd = ?,
-                                exclude_packages = ?, enabled = ?, notes = ?
+                                exclude_packages = ?, tls_endpoints = ?, enabled = ?, notes = ?
                             WHERE id = ?
                             """,
                             (
@@ -325,6 +335,7 @@ class DatabaseStore:
                                 health_check_cmd.strip(),
                                 pre_update_cmd.strip(),
                                 _encode_packages(clean_excludes),
+                                _encode_packages(clean_tls),
                                 1 if enabled else 0,
                                 notes.strip(),
                                 server_id,
@@ -337,7 +348,8 @@ class DatabaseStore:
                             UPDATE servers
                             SET alias = ?, sudo_password_enc = ?, distro = ?, group_name = ?,
                                 autoremove = ?, security_only = ?, health_check_cmd = ?,
-                                pre_update_cmd = ?, exclude_packages = ?, enabled = ?, notes = ?
+                                pre_update_cmd = ?, exclude_packages = ?, tls_endpoints = ?,
+                                enabled = ?, notes = ?
                             WHERE id = ?
                             """,
                             (
@@ -350,6 +362,7 @@ class DatabaseStore:
                                 health_check_cmd.strip(),
                                 pre_update_cmd.strip(),
                                 _encode_packages(clean_excludes),
+                                _encode_packages(clean_tls),
                                 1 if enabled else 0,
                                 notes.strip(),
                                 server_id,
@@ -431,8 +444,8 @@ class DatabaseStore:
                     INSERT INTO run_logs (
                         batch_id, alias, action, started_at, finished_at,
                         duration_sec, status, success, updates_found, upgraded,
-                        reboot_required, reboot_packages, packages, error_message, output_log
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        reboot_required, reboot_packages, packages, distro, error_message, output_log
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         entry.batch_id,
@@ -448,6 +461,7 @@ class DatabaseStore:
                         1 if entry.reboot_required else 0,
                         _encode_packages(entry.reboot_packages),
                         _encode_packages(entry.packages),
+                        entry.distro,
                         entry.error_message,
                         entry.output_log,
                     ),
@@ -467,7 +481,7 @@ class DatabaseStore:
                     """
                     SELECT id, batch_id, alias, action, started_at, finished_at,
                            duration_sec, status, success, updates_found, upgraded,
-                           reboot_required, reboot_packages, packages, error_message, '' AS output_log
+                           reboot_required, reboot_packages, packages, distro, error_message, '' AS output_log
                     FROM run_logs
                     WHERE alias = ?
                     ORDER BY id DESC
@@ -480,7 +494,7 @@ class DatabaseStore:
                     """
                     SELECT id, batch_id, alias, action, started_at, finished_at,
                            duration_sec, status, success, updates_found, upgraded,
-                           reboot_required, reboot_packages, packages, error_message, '' AS output_log
+                           reboot_required, reboot_packages, packages, distro, error_message, '' AS output_log
                     FROM run_logs
                     ORDER BY id DESC
                     LIMIT ?

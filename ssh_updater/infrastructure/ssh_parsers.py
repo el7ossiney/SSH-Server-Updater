@@ -3,6 +3,10 @@
 from typing import Callable
 
 from ssh_updater.domain.models import ServerHealthSnapshot
+from ssh_updater.infrastructure.ssl_checker import (
+    parse_letsencrypt_probe_entries,
+    summarize_ssl_results,
+)
 
 SUDO_AUTH_FAILURE_MARKERS = (
     "incorrect password",
@@ -10,6 +14,17 @@ SUDO_AUTH_FAILURE_MARKERS = (
     "a password is required",
     "authentication failure",
     "sorry, try again",
+)
+
+TRANSIENT_NETWORK_MARKERS = (
+    "connection timed out",
+    "connection reset by peer",
+    "broken pipe",
+    "temporary failure in name resolution",
+    "network is unreachable",
+    "no route to host",
+    "kex_exchange_identification",
+    "connection closed by remote host",
 )
 
 _STAGE_MAP = {
@@ -60,6 +75,23 @@ def is_ssh_or_sudo_auth_error(output_text: str) -> bool:
     )
 
 
+def is_transient_network_error(output_text: str, exit_code: int) -> bool:
+    """Return True only for transient SSH transport errors (never auth/sudo/host-key failures)."""
+    lowered = (output_text or "").lower()
+    if any(
+        marker in lowered
+        for marker in (
+            *SUDO_AUTH_FAILURE_MARKERS,
+            "permission denied",
+            "host key verification failed",
+        )
+    ):
+        return False
+    if any(marker in lowered for marker in TRANSIENT_NETWORK_MARKERS):
+        return True
+    return exit_code == 255 and not lowered.strip()
+
+
 class UpdateStreamParser:
     """Stateful parser consuming streamed SSH update script markers and package lines."""
 
@@ -67,6 +99,8 @@ class UpdateStreamParser:
         self.updates_found = 0
         self.upgraded = False
         self.was_check_only = check_only
+        self.detected_distro = ""
+        self.upgrade_started = False
         self.low_disk_info: tuple[str, str] | None = None
         self.reboot_required = False
         self.capturing_packages = False
@@ -79,10 +113,14 @@ class UpdateStreamParser:
         """Process one line; returns True if it was an internal marker (not user output)."""
         stripped = line.rstrip("\r\n")
         if stripped.startswith("__DISTRO__:"):
+            self.detected_distro = stripped.split(":", 1)[1].strip()
             return True
         if stripped.startswith("__STAGE__:"):
             self.capturing_packages = False
-            mapped = _STAGE_MAP.get(stripped.split(":", 1)[1])
+            stage_code = stripped.split(":", 1)[1]
+            if stage_code == "UPGRADE":
+                self.upgrade_started = True
+            mapped = _STAGE_MAP.get(stage_code)
             if mapped:
                 self._on_stage(mapped)
             return True
@@ -105,6 +143,7 @@ class UpdateStreamParser:
             return True
         if stripped.startswith("__UPGRADED__:"):
             self.capturing_packages = False
+            self.upgrade_started = True
             self.upgraded = True
             return True
         if stripped.startswith("__LOW_DISK__:"):
@@ -142,6 +181,7 @@ def parse_health_snapshot_output(
     exit_code: int,
     checked_at: str,
     cancelled: bool = False,
+    ssl_entries: list[str] | None = None,
 ) -> ServerHealthSnapshot:
     """Build a ServerHealthSnapshot from parsed health markers and process exit status."""
     if cancelled:
@@ -165,6 +205,9 @@ def parse_health_snapshot_output(
     except ValueError:
         mem_pct = -1
 
+    ssl_results = parse_letsencrypt_probe_entries(ssl_entries or [])
+    ssl_min_days, ssl_summary = summarize_ssl_results(ssl_results)
+
     return ServerHealthSnapshot(
         alias=alias,
         success=True,
@@ -176,5 +219,7 @@ def parse_health_snapshot_output(
         mem_used_pct=mem_pct,
         mem_summary=data.get("__HEALTH_MEM_SUM__", ""),
         load_avg=data.get("__HEALTH_LOAD__", ""),
+        ssl_min_days=ssl_min_days,
+        ssl_summary=ssl_summary,
         checked_at=checked_at,
     )

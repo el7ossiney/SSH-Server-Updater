@@ -10,6 +10,13 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Callable
 
 from ssh_updater.application.batch_runner import run_health_sweep
+from ssh_updater.domain.health import (
+    DISK_WARN_PCT,
+    MEM_WARN_PCT,
+    SSL_WARN_DAYS,
+    classify_health_snapshot,
+    is_health_alert,
+)
 from ssh_updater.domain.models import ServerHealthSnapshot, ServerTarget
 from ssh_updater.infrastructure.ssh_runner import SshAliasRunner
 from ssh_updater.ui.theme import (
@@ -30,7 +37,7 @@ from ssh_updater.ui.theme import (
     make_button,
     make_card,
 )
-from ssh_updater.ui.views import configure_tree_tags
+from ssh_updater.ui.views import attach_tree_context_menu, configure_tree_tags
 
 
 class HealthView:
@@ -49,6 +56,7 @@ class HealthView:
         is_running: Callable[[], bool],
         set_running: Callable[[bool], None],
         set_banner: Callable[[str, str, str, str], None],
+        server_actions: dict[str, Callable[[str], None]] | None = None,
     ) -> None:
         self.root = root
         self.runner = runner
@@ -60,6 +68,7 @@ class HealthView:
         self._is_running = is_running
         self._set_running = set_running
         self._set_banner = set_banner
+        self._server_actions = server_actions or {}
 
         self.snapshots: list[ServerHealthSnapshot] = []
         self._build(parent)
@@ -76,10 +85,16 @@ class HealthView:
         )
         self.btn_scan.pack(side="left", padx=(0, 8))
 
+        self.btn_services = make_button(bar, "Services", self._on_open_services, padx=12, pady=6)
+        self.btn_services.pack(side="left", padx=(0, 8))
+
         make_button(bar, "Export Inventory CSV", self._on_export_csv, padx=12, pady=6).pack(side="left")
         tk.Label(
             bar,
-            text="Thresholds: Warning (Disk >= 85% / RAM >= 90%) | Critical (Disk >= 95% / RAM >= 95%)",
+            text=(
+                f"Thresholds: Warning (Disk >= {DISK_WARN_PCT}% / RAM >= {MEM_WARN_PCT}% / SSL < {SSL_WARN_DAYS}d) "
+                "| Critical (Disk >= 95% / RAM >= 95% / SSL <= 3d)"
+            ),
             bg=BG_SURFACE,
             fg=FG_MUTED,
             font=FONT_SMALL,
@@ -95,7 +110,7 @@ class HealthView:
         wrap.grid_rowconfigure(0, weight=1)
         wrap.grid_columnconfigure(0, weight=1)
 
-        hcols = ("alias", "status", "os", "kernel", "uptime", "disk", "memory", "load", "checked")
+        hcols = ("alias", "status", "os", "kernel", "uptime", "disk", "memory", "load", "ssl", "checked")
         self.tree = ttk.Treeview(
             wrap,
             columns=hcols,
@@ -104,15 +119,16 @@ class HealthView:
             selectmode="browse",
         )
         hheadings = [
-            ("alias", "Alias", 120, 90, "w", False),
-            ("status", "Health", 85, 70, "center", False),
-            ("os", "OS", 170, 110, "w", True),
-            ("kernel", "Kernel", 130, 90, "w", False),
-            ("uptime", "Uptime", 145, 100, "w", True),
-            ("disk", "Disk /", 110, 85, "w", False),
-            ("memory", "Memory", 135, 100, "w", False),
-            ("load", "Load Avg", 125, 95, "w", False),
-            ("checked", "Checked At", 140, 110, "w", False),
+            ("alias", "Alias", 115, 85, "w", False),
+            ("status", "Health", 80, 68, "center", False),
+            ("os", "OS", 155, 100, "w", True),
+            ("kernel", "Kernel", 120, 85, "w", False),
+            ("uptime", "Uptime", 135, 95, "w", True),
+            ("disk", "Disk /", 105, 80, "w", False),
+            ("memory", "Memory", 130, 95, "w", False),
+            ("load", "Load Avg", 115, 90, "w", False),
+            ("ssl", "SSL Expiry", 130, 95, "w", False),
+            ("checked", "Checked At", 135, 105, "w", False),
         ]
         for col_id, text, width, minw, anchor, stretch in hheadings:
             self.tree.heading(col_id, text=text, anchor=anchor)
@@ -120,13 +136,38 @@ class HealthView:
 
         configure_tree_tags(self.tree)
         self.tree.grid(row=0, column=0, sticky="nsew")
+        attach_tree_context_menu(self.tree, self._build_context_menu_items)
 
         scroll = ttk.Scrollbar(wrap, orient="vertical", command=self.tree.yview, style="Vertical.TScrollbar")
         scroll.grid(row=0, column=1, sticky="ns")
         self.tree.configure(yscrollcommand=scroll.set)
 
+    def _build_context_menu_items(self, iid: str) -> list[tuple[str, Callable[[], None]] | None]:
+        values = self.tree.item(iid, "values")
+        alias = str(values[0]) if values else iid
+        items: list[tuple[str, Callable[[], None]] | None] = []
+        if "open_terminal" in self._server_actions:
+            items.append(("Open SSH Terminal", lambda a=alias: self._server_actions["open_terminal"](a)))
+        if "inspect_services" in self._server_actions:
+            items.append(("Inspect Services...", lambda a=alias: self._server_actions["inspect_services"](a)))
+        if items and "copy_alias" in self._server_actions:
+            items.append(None)
+        if "copy_alias" in self._server_actions:
+            items.append(("Copy Alias", lambda a=alias: self._server_actions["copy_alias"](a)))
+        return items
+
     def refresh_buttons(self, running: bool) -> None:
         self.btn_scan.configure(state="disabled" if running else "normal")
+
+    def _on_open_services(self) -> None:
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("Select Server", "Select a server row in the Health table first.", parent=self.root)
+            return
+        values = self.tree.item(sel[0], "values")
+        alias = str(values[0]) if values else sel[0]
+        if "inspect_services" in self._server_actions:
+            self._server_actions["inspect_services"](alias)
 
     def _on_scan_health(self) -> None:
         if self._is_running():
@@ -148,7 +189,7 @@ class HealthView:
                 "",
                 tk.END,
                 iid=srv.alias,
-                values=(srv.alias, "Scanning...", "-", "-", "-", "-", "-", "-", "-"),
+                values=(srv.alias, "Scanning...", "-", "-", "-", "-", "-", "-", "-", "-"),
                 tags=("running",),
             )
 
@@ -173,18 +214,25 @@ class HealthView:
 
     def handle_item_done(self, snap: ServerHealthSnapshot) -> None:
         self.snapshots.append(snap)
+        health_lbl, severity = classify_health_snapshot(snap)
+        tag_map = {"offline": "error", "critical": "error", "warning": "updates", "healthy": "uptodate"}
+        tag = tag_map.get(severity, "uptodate")
         if not snap.success:
-            values = (snap.alias, "Offline", snap.error_message or "Error", "-", "-", "-", "-", "-", snap.checked_at)
-            tag = "error"
+            values = (
+                snap.alias,
+                health_lbl,
+                snap.error_message or "Error",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+                snap.ssl_summary or "-",
+                snap.checked_at,
+            )
         else:
             disk_str = f"{snap.disk_used_pct}% ({snap.disk_free})" if snap.disk_used_pct >= 0 else (snap.disk_free or "-")
             mem_str = f"{snap.mem_used_pct}% ({snap.mem_summary})" if snap.mem_used_pct >= 0 else (snap.mem_summary or "-")
-            if snap.disk_used_pct >= 95 or snap.mem_used_pct >= 95:
-                health_lbl, tag = "Critical", "error"
-            elif snap.disk_used_pct >= 85 or snap.mem_used_pct >= 90:
-                health_lbl, tag = "Warning", "updates"
-            else:
-                health_lbl, tag = "Healthy", "uptodate"
             values = (
                 snap.alias,
                 health_lbl,
@@ -194,6 +242,7 @@ class HealthView:
                 disk_str,
                 mem_str,
                 snap.load_avg or "-",
+                snap.ssl_summary or "-",
                 snap.checked_at,
             )
         if self.tree.exists(snap.alias):
@@ -201,7 +250,7 @@ class HealthView:
 
     def handle_all_done(self, snaps: list[ServerHealthSnapshot], total: int) -> None:
         online = sum(1 for s in snaps if s.success)
-        alerts = sum(1 for s in snaps if not s.success or s.disk_used_pct >= 85 or s.mem_used_pct >= 90)
+        alerts = sum(1 for s in snaps if is_health_alert(s))
         summary = f"Health scan complete: {online}/{total} online | {alerts} warning/offline"
         if alerts > 0:
             self._set_banner(summary, BG_WARNING, FG_WARNING, ACCENT_WARNING)
@@ -237,6 +286,8 @@ class HealthView:
                     "mem_used_pct",
                     "mem_summary",
                     "load_avg",
+                    "ssl_min_days",
+                    "ssl_summary",
                     "checked_at",
                     "error_message",
                 ]
@@ -254,6 +305,8 @@ class HealthView:
                         s.mem_used_pct,
                         s.mem_summary,
                         s.load_avg,
+                        "" if s.ssl_min_days is None else s.ssl_min_days,
+                        s.ssl_summary,
                         s.checked_at,
                         s.error_message,
                     ]

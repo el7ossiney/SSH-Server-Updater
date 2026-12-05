@@ -17,6 +17,7 @@ class ServerTarget:
     health_check_cmd: str = ""
     pre_update_cmd: str = ""
     exclude_packages: list[str] = field(default_factory=list)
+    tls_endpoints: list[str] = field(default_factory=list)
     enabled: bool = True
     notes: str = ""
     last_run_at: str = ""
@@ -42,6 +43,7 @@ class ServerRunResult:
     health_ok: bool | None = None
     health_message: str = ""
     packages: list[str] = field(default_factory=list)
+    distro: str = ""
 
 
 @dataclass
@@ -63,6 +65,7 @@ class RunLogEntry:
     error_message: str = ""
     output_log: str = ""
     packages: list[str] = field(default_factory=list)
+    distro: str = ""
     id: int | None = None
 
 
@@ -103,5 +106,7 @@ class ServerHealthSnapshot:
     mem_used_pct: int = -1
     mem_summary: str = ""
     load_avg: str = ""
+    ssl_min_days: int | None = None
+    ssl_summary: str = ""
     error_message: str = ""
     checked_at: str = ""

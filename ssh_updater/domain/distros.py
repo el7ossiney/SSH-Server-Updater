@@ -163,7 +163,12 @@ def _build_dnf_yum_body(
         'if [ "$RC" -eq 100 ] && [ -n "$UPGRADABLE" ]; then '
         r'COUNT=$(printf "%s\n" "$UPGRADABLE" | wc -l | tr -d " "); '
         'echo "__UPDATES_COUNT__:$COUNT"; '
-        r'printf "%s\n" "$UPGRADABLE"; '
+        r'printf "%s\n" "$UPGRADABLE" | while read -r p v r _rest; do '
+        'n=${p%.*}; ov=""; '
+        'if command -v rpm >/dev/null 2>&1; then ov=$(rpm -q --qf "%{VERSION}-%{RELEASE}" "$n" 2>/dev/null) || ov=""; fi; '
+        r'if [ -n "$ov" ]; then printf "%s %s -> %s %s\n" "$p" "$ov" "$v" "$r"; '
+        r'else printf "%s %s %s\n" "$p" "$v" "$r"; fi; '
+        "done; "
         f"{action_block}; "
         "else "
         'echo "__UPDATES_COUNT__:0"; '
@@ -467,7 +472,16 @@ def build_health_snapshot_script() -> str:
         "fi; "
         'L1=""; L2=""; L3=""; '
         "if [ -r /proc/loadavg ]; then read -r L1 L2 L3 _ < /proc/loadavg; fi; "
-        'echo "__HEALTH_LOAD__:${L1:-?} ${L2:-?} ${L3:-?}"'
+        'echo "__HEALTH_LOAD__:${L1:-?} ${L2:-?} ${L3:-?}"; '
+        "if command -v openssl >/dev/null 2>&1 && [ -d /etc/letsencrypt/live ]; then "
+        "for f in /etc/letsencrypt/live/*/cert.pem; do "
+        'if [ -r "$f" ]; then '
+        'd=$(basename "$(dirname "$f")"); '
+        'ed=$(openssl x509 -enddate -noout -in "$f" 2>/dev/null | sed "s/^notAfter=//" || true); '
+        'if [ -n "$ed" ]; then echo "__HEALTH_SSL__:$d|$ed"; fi; '
+        "fi; "
+        "done; "
+        "fi"
     )
 
 

@@ -31,7 +31,7 @@ from ssh_updater.ui.theme import (
     make_card,
     make_entry,
 )
-from ssh_updater.ui.views import configure_tree_tags, copy_text_widget
+from ssh_updater.ui.views import attach_tree_context_menu, configure_tree_tags, copy_text_widget
 
 
 class DashboardView:
@@ -47,6 +47,7 @@ class DashboardView:
         set_banner: Callable[[str, str, str, str], None],
         update_kpis: Callable[[], None],
         batch_actions: dict[str, Callable[[], None]],
+        server_actions: dict[str, Callable[[str], None]] | None = None,
     ) -> None:
         self.root = root
         self.db = db
@@ -55,6 +56,7 @@ class DashboardView:
         self._set_banner = set_banner
         self._update_kpis = update_kpis
         self._batch_actions = batch_actions
+        self._server_actions = server_actions or {}
 
         self.servers: list[ServerTarget] = []
         self.row_by_alias: dict[str, str] = {}
@@ -249,6 +251,7 @@ class DashboardView:
         self.tree.grid(row=0, column=0, sticky="nsew")
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self._on_selection_changed())
         self.tree.bind("<Double-1>", lambda _e: self._on_edit_server())
+        attach_tree_context_menu(self.tree, self._build_context_menu_items)
 
         tree_scroll = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview, style="Vertical.TScrollbar")
         tree_scroll.grid(row=0, column=1, sticky="ns")
@@ -308,6 +311,26 @@ class DashboardView:
 
         paned.add(table_card, minsize=180, stretch="always")
         paned.add(term_card, minsize=160, stretch="always")
+
+    def _build_context_menu_items(self, iid: str) -> list[tuple[str, Callable[[], None]] | None]:
+        values = self.tree.item(iid, "values")
+        if not values:
+            return []
+        alias = str(values[0])
+        items: list[tuple[str, Callable[[], None]] | None] = []
+        if "open_terminal" in self._server_actions:
+            items.append(("Open SSH Terminal", lambda a=alias: self._server_actions["open_terminal"](a)))
+        if not self._is_running():
+            items.append(("Test Connection", lambda: self._batch_actions["test_conn"]()))
+            items.append(("Run Selected", lambda: self._batch_actions["run_selected"]()))
+        if "inspect_services" in self._server_actions:
+            items.append(("Inspect Services...", lambda a=alias: self._server_actions["inspect_services"](a)))
+        items.append(None)
+        if not self._is_running():
+            items.append(("Edit Server", self._on_edit_server))
+        if "copy_alias" in self._server_actions:
+            items.append(("Copy Alias", lambda a=alias: self._server_actions["copy_alias"](a)))
+        return items
 
     def _on_group_filter_changed(self) -> None:
         selected_group = self.var_group_filter.get()
@@ -576,6 +599,7 @@ class DashboardView:
                 health_check_cmd=res.health_check_cmd,
                 pre_update_cmd=res.pre_update_cmd,
                 exclude_packages=res.exclude_packages,
+                tls_endpoints=res.tls_endpoints,
             )
             self.reload_servers_table()
         except Exception as exc:
@@ -606,6 +630,7 @@ class DashboardView:
                 health_check_cmd=res.health_check_cmd,
                 pre_update_cmd=res.pre_update_cmd,
                 exclude_packages=res.exclude_packages,
+                tls_endpoints=res.tls_endpoints,
             )
             self.reload_servers_table()
         except Exception as exc:

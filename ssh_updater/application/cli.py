@@ -7,11 +7,22 @@ import sys
 import threading
 
 from ssh_updater import APP_VERSION, resolve_data_dir
-from ssh_updater.application.batch_runner import resolve_run_status, run_batch, run_rolling_reboot
+from ssh_updater.application.batch_runner import (
+    resolve_run_status,
+    run_batch,
+    run_health_sweep,
+    run_rolling_reboot,
+)
+from ssh_updater.domain.health import classify_health_snapshot, is_health_alert, snapshot_alert_reasons
 from ssh_updater.domain.maintenance import is_within_window, load_maintenance_window
 from ssh_updater.domain.models import ServerRunResult
+from ssh_updater.domain.ssh_config import load_ssh_runtime_settings
 from ssh_updater.infrastructure.db_store import DatabaseStore
-from ssh_updater.infrastructure.notifier import load_notification_config, notify_batch_summary
+from ssh_updater.infrastructure.notifier import (
+    load_notification_config,
+    notify_batch_summary,
+    notify_health_summary,
+)
 from ssh_updater.infrastructure.profile_io import export_profile, import_profile
 from ssh_updater.infrastructure.ssh_runner import SshAliasRunner
 
@@ -27,6 +38,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--headless", action="store_true", help="Run without opening the GUI.")
     parser.add_argument("--check-only", action="store_true", help="Check for updates without installing.")
+    parser.add_argument("--health-check", action="store_true", help="Run health & inventory checks without updating.")
     parser.add_argument("--group", default="", help="Only run enabled servers in this group.")
     parser.add_argument("--alias", default="", help="Only run a single specific server alias.")
     parser.add_argument("--parallel", type=int, default=3, help="Max concurrent SSH workers (1-10).")
@@ -102,7 +114,7 @@ def run_cli(
     if profile_code is not None:
         return profile_code
 
-    if not args.check_only and not args.ignore_maintenance:
+    if not args.check_only and not args.health_check and not args.ignore_maintenance:
         maint = load_maintenance_window(db)
         allowed, reason = is_within_window(maint)
         if not allowed:
@@ -123,7 +135,11 @@ def run_cli(
                 print(f"Update skipped: {reason}", file=sys.stderr)
             return 3
 
-    active_runner = runner or SshAliasRunner()
+    if runner is not None:
+        active_runner = runner
+    else:
+        active_runner = SshAliasRunner()
+        active_runner.configure(load_ssh_runtime_settings(db))
 
     if args.alias.strip():
         targets = [s for s in db.list_servers(only_enabled=False) if s.alias == args.alias.strip()]
@@ -131,12 +147,13 @@ def run_cli(
         targets = db.list_servers(only_enabled=True, group_name=args.group.strip() or None)
 
     if not targets:
+        mode_name = "health_check" if args.health_check else ("check" if args.check_only else "update")
         if args.json:
             print(
                 json.dumps(
                     {
                         "version": APP_VERSION,
-                        "mode": "check" if args.check_only else "update",
+                        "mode": mode_name,
                         "error": "No matching servers found in database.",
                         "results": [],
                     },
@@ -146,6 +163,9 @@ def run_cli(
         else:
             print("No matching servers found in database.", file=sys.stderr)
         return 2
+
+    if args.health_check:
+        return _run_health_cli(args, db, targets, active_runner)
 
     print_lock = threading.Lock()
 
@@ -231,6 +251,76 @@ def run_cli(
         print(json.dumps(payload, indent=2, ensure_ascii=False))
 
     return 1 if (failed > 0 or reboot_failed > 0) else 0
+
+
+def _run_health_cli(
+    args: argparse.Namespace,
+    db: DatabaseStore,
+    targets: list,
+    runner: SshAliasRunner,
+) -> int:
+    """Execute headless parallel health check and optionally emit alerts / JSON."""
+    print_lock = threading.Lock()
+
+    def on_snap_done(snap) -> None:
+        if args.json:
+            return
+        label, _sev = classify_health_snapshot(snap)
+        reasons = snapshot_alert_reasons(snap)
+        detail = ", ".join(reasons) if reasons else f"Disk {snap.disk_used_pct}% | RAM {snap.mem_used_pct}%"
+        with print_lock:
+            print(f"[{snap.alias}] {label} | {detail}")
+
+    snapshots = run_health_sweep(
+        targets=targets,
+        runner=runner,
+        workers=max(1, min(int(args.parallel), 10)),
+        on_server_done=on_snap_done,
+    )
+
+    if args.notify:
+        notify_health_summary(load_notification_config(db), snapshots)
+
+    alerts = sum(1 for s in snapshots if is_health_alert(s))
+    if args.json:
+        online = sum(1 for s in snapshots if s.success)
+        warning_cnt = sum(1 for s in snapshots if classify_health_snapshot(s)[1] == "warning")
+        critical_cnt = sum(1 for s in snapshots if classify_health_snapshot(s)[1] == "critical")
+        payload = {
+            "version": APP_VERSION,
+            "mode": "health_check",
+            "summary": {
+                "targeted": len(targets),
+                "processed": len(snapshots),
+                "online": online,
+                "offline": len(snapshots) - online,
+                "warning": warning_cnt,
+                "critical": critical_cnt,
+                "alerts": alerts,
+            },
+            "results": [
+                {
+                    "alias": s.alias,
+                    "status": classify_health_snapshot(s)[0],
+                    "severity": classify_health_snapshot(s)[1],
+                    "success": s.success,
+                    "disk_used_pct": s.disk_used_pct,
+                    "disk_free": s.disk_free,
+                    "mem_used_pct": s.mem_used_pct,
+                    "mem_summary": s.mem_summary,
+                    "load_avg": s.load_avg,
+                    "ssl_min_days": getattr(s, "ssl_min_days", None),
+                    "ssl_summary": getattr(s, "ssl_summary", ""),
+                    "reasons": snapshot_alert_reasons(s),
+                    "error_message": s.error_message,
+                    "checked_at": s.checked_at,
+                }
+                for s in snapshots
+            ],
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+
+    return 1 if alerts > 0 else 0
 
 
 if __name__ == "__main__":

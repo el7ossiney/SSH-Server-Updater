@@ -11,6 +11,7 @@ from ssh_updater.domain.distros import (
     parse_exclude_packages,
 )
 from ssh_updater.domain.models import ServerTarget
+from ssh_updater.infrastructure.ssl_checker import parse_tls_endpoints
 from ssh_updater.ui.dialogs.common import DEFAULT_GROUPS, center_dialog, merge_groups
 from ssh_updater.ui.theme import (
     BG_CANVAS,
@@ -41,6 +42,7 @@ class ServerFormResult:
     health_check_cmd: str
     pre_update_cmd: str
     exclude_packages: list[str] = field(default_factory=list)
+    tls_endpoints: list[str] = field(default_factory=list)
 
 
 class ServerDialog(tk.Toplevel):
@@ -78,6 +80,9 @@ class ServerDialog(tk.Toplevel):
         self.var_health_cmd = tk.StringVar(value=existing.health_check_cmd if existing else "")
         self.var_exclude_pkgs = tk.StringVar(
             value=", ".join(existing.exclude_packages) if (existing and existing.exclude_packages) else ""
+        )
+        self.var_tls_endpoints = tk.StringVar(
+            value=", ".join(existing.tls_endpoints) if (existing and existing.tls_endpoints) else ""
         )
         self.var_enabled = tk.BooleanVar(value=existing.enabled if existing else True)
         self.var_notes = tk.StringVar(value=existing.notes if existing else "")
@@ -192,7 +197,6 @@ class ServerDialog(tk.Toplevel):
             ("Notes (optional)", self.var_notes, "entry_notes"),
             ("Pre-Update Hook (optional, e.g. backup or maintenance mode)", self.var_pre_update_cmd, "entry_pre_update"),
             ("Post-Update Health Check (optional, e.g. systemctl is-active nginx)", self.var_health_cmd, "entry_health"),
-            ("Exclude Packages (optional, comma-separated, e.g. postgresql, docker-ce)", self.var_exclude_pkgs, "entry_exclude_pkgs"),
         ]
         for label_text, var, attr_name in text_fields:
             tk.Label(body, text=label_text, bg=BG_SURFACE, fg=FG_MUTED, font=FONT_SMALL, anchor="w").grid(
@@ -200,9 +204,38 @@ class ServerDialog(tk.Toplevel):
             )
             next_row += 1
             entry = make_entry(body, var, width=38)
-            entry.grid(row=next_row, column=0, columnspan=2, sticky="ew", ipady=4, pady=(0, 10))
+            entry.grid(row=next_row, column=0, columnspan=2, sticky="ew", ipady=4, pady=(0, 8))
             setattr(self, attr_name, entry)
             next_row += 1
+
+        row_extra = tk.Frame(body, bg=BG_SURFACE)
+        row_extra.grid(row=next_row, column=0, columnspan=2, sticky="ew", pady=(2, 10))
+        row_extra.grid_columnconfigure(0, weight=1)
+        row_extra.grid_columnconfigure(1, weight=1)
+
+        tk.Label(
+            row_extra,
+            text="Exclude Packages (comma-separated)",
+            bg=BG_SURFACE,
+            fg=FG_MUTED,
+            font=FONT_SMALL,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 8), pady=(0, 4))
+        tk.Label(
+            row_extra,
+            text="TLS Endpoints for SSL Monitor (host[:port])",
+            bg=BG_SURFACE,
+            fg=FG_MUTED,
+            font=FONT_SMALL,
+            anchor="w",
+        ).grid(row=0, column=1, sticky="ew", pady=(0, 4))
+
+        self.entry_exclude_pkgs = make_entry(row_extra, self.var_exclude_pkgs, width=20)
+        self.entry_exclude_pkgs.grid(row=1, column=0, sticky="ew", ipady=4, padx=(0, 8))
+
+        self.entry_tls_endpoints = make_entry(row_extra, self.var_tls_endpoints, width=20)
+        self.entry_tls_endpoints.grid(row=1, column=1, sticky="ew", ipady=4)
+        next_row += 1
 
         checkboxes = [
             ("Security updates only (where supported)", self.var_security_only, 4),
@@ -257,6 +290,7 @@ class ServerDialog(tk.Toplevel):
 
         try:
             excludes = parse_exclude_packages(self.var_exclude_pkgs.get())
+            tls_endpoints = parse_tls_endpoints(self.var_tls_endpoints.get())
         except ValueError as exc:
             messagebox.showerror("Validation Error", str(exc), parent=self)
             return
@@ -275,5 +309,6 @@ class ServerDialog(tk.Toplevel):
             health_check_cmd=self.var_health_cmd.get().strip(),
             pre_update_cmd=self.var_pre_update_cmd.get().strip(),
             exclude_packages=excludes,
+            tls_endpoints=tls_endpoints,
         )
         self.destroy()

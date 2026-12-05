@@ -36,7 +36,7 @@ from ssh_updater.ui.theme import (
     make_card,
     make_entry,
 )
-from ssh_updater.ui.views import configure_tree_tags, copy_text_widget
+from ssh_updater.ui.views import attach_tree_context_menu, configure_tree_tags, copy_text_widget
 
 _FLEET_HEADER_PREFIXES = (
     "filesystem",
@@ -87,6 +87,7 @@ class FleetView:
         is_running: Callable[[], bool],
         set_running: Callable[[bool], None],
         set_banner: Callable[[str, str, str, str], None],
+        server_actions: dict[str, Callable[[str], None]] | None = None,
     ) -> None:
         self.root = root
         self.db = db
@@ -99,6 +100,7 @@ class FleetView:
         self._is_running = is_running
         self._set_running = set_running
         self._set_banner = set_banner
+        self._server_actions = server_actions or {}
 
         self.var_snippet = tk.StringVar(value="")
         self.var_cmd = tk.StringVar(value="uptime")
@@ -223,6 +225,7 @@ class FleetView:
         configure_tree_tags(self.tree)
         self.tree.grid(row=0, column=0, sticky="nsew")
         self.tree.bind("<<TreeviewSelect>>", self.on_select_row)
+        attach_tree_context_menu(self.tree, self._build_context_menu_items)
 
         fscroll = ttk.Scrollbar(res_wrap, orient="vertical", command=self.tree.yview, style="Vertical.TScrollbar")
         fscroll.grid(row=0, column=1, sticky="ns")
@@ -280,6 +283,20 @@ class FleetView:
         paned.add(res_card, minsize=170, stretch="always")
         paned.add(out_card, minsize=170, stretch="always")
         self.reload_snippets()
+
+    def _build_context_menu_items(self, iid: str) -> list[tuple[str, Callable[[], None]] | None]:
+        values = self.tree.item(iid, "values")
+        alias = str(values[0]) if values else iid
+        items: list[tuple[str, Callable[[], None]] | None] = []
+        if "open_terminal" in self._server_actions:
+            items.append(("Open SSH Terminal", lambda a=alias: self._server_actions["open_terminal"](a)))
+        if "inspect_services" in self._server_actions:
+            items.append(("Inspect Services...", lambda a=alias: self._server_actions["inspect_services"](a)))
+        if items and "copy_alias" in self._server_actions:
+            items.append(None)
+        if "copy_alias" in self._server_actions:
+            items.append(("Copy Alias", lambda a=alias: self._server_actions["copy_alias"](a)))
+        return items
 
     def refresh_buttons(self, running: bool) -> None:
         self.btn_run.configure(state="disabled" if running else "normal")

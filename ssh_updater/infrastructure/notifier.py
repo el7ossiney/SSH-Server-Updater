@@ -9,7 +9,9 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 import urllib.request
 
-from ssh_updater.domain.models import ServerRunResult
+from ssh_updater import APP_VERSION
+from ssh_updater.domain.health import is_health_alert, snapshot_alert_reasons
+from ssh_updater.domain.models import ServerHealthSnapshot, ServerRunResult
 
 
 WEBHOOK_TYPES = ("none", "discord", "slack", "telegram")
@@ -160,7 +162,7 @@ def send_webhook(
             method="POST",
             headers={
                 "Content-Type": "application/json",
-                "User-Agent": "SSH-Server-Updater/2.0",
+                "User-Agent": f"SSH-Server-Updater/{APP_VERSION}",
             },
         )
         with opener(req, timeout=10) as resp:
@@ -213,6 +215,49 @@ def notify_batch_summary(
     if config.webhook_type != "none":
         ok, msg = send_webhook(config, title, body, opener=opener)
         return ok, msg
+
+    if desktop_sent:
+        return True, "Desktop notification sent."
+    return True, "Notifications disabled."
+
+
+def notify_health_summary(
+    config: NotificationConfig,
+    snapshots: list[ServerHealthSnapshot],
+    opener: Callable[..., Any] = urllib.request.urlopen,
+) -> tuple[bool, str]:
+    """Send desktop and/or webhook alert summarizing a scheduled health sweep."""
+    if not snapshots:
+        return True, "No health snapshots to notify."
+
+    alert_items: list[tuple[ServerHealthSnapshot, list[str]]] = [
+        (snap, snapshot_alert_reasons(snap)) for snap in snapshots if is_health_alert(snap)
+    ]
+    if config.only_on_alert and not alert_items:
+        return True, "Skipped notification (all servers healthy)."
+
+    online = sum(1 for s in snapshots if s.success)
+    offline = len(snapshots) - online
+    title = (
+        "SSH Server Updater — Health Alert"
+        if alert_items
+        else "SSH Server Updater — Health Check Summary"
+    )
+    lines = [
+        f"Scanned: {len(snapshots)} | Online: {online} | Offline: {offline} | Alerts: {len(alert_items)}"
+    ]
+    for snap, reasons in alert_items[:15]:
+        lines.append(f"- {snap.alias}: {', '.join(reasons)}")
+    if len(alert_items) > 15:
+        lines.append(f"...and {len(alert_items) - 15} more server(s).")
+    body = "\n".join(lines)
+
+    desktop_sent = False
+    if config.desktop_enabled:
+        desktop_sent = send_desktop_notification(title, body)
+
+    if config.webhook_type != "none":
+        return send_webhook(config, title, body, opener=opener)
 
     if desktop_sent:
         return True, "Desktop notification sent."

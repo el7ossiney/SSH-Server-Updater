@@ -171,6 +171,65 @@ class TestCliAndMaintenance(unittest.TestCase):
             self.assertEqual(code_override, 0)
             self.assertTrue(html_out.exists())
 
+    def test_health_check_cli_json_notify_and_bypasses_maintenance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "health_cli.db"
+            db = DatabaseStore(db_path)
+            db.add_server("web1", "pw", enabled=True)
+            save_maintenance_window(
+                db,
+                MaintenanceWindow(enabled=True, start_hhmm="03:00", end_hhmm="03:05", days=("TUE",)),
+            )
+
+            proc_healthy = FakePopenProcess(
+                lines=[
+                    b"__HEALTH_OS__:Ubuntu 24.04\n",
+                    b"__HEALTH_KERNEL__:6.8.0\n",
+                    b"__HEALTH_UPTIME__:up 2 days\n",
+                    b"__HEALTH_DISK_PCT__:42\n",
+                    b"__HEALTH_DISK_FREE__:28000MB\n",
+                    b"__HEALTH_MEM_PCT__:55\n",
+                    b"__HEALTH_MEM_SUM__:2200/4000MB\n",
+                    b"__HEALTH_LOAD__:0.10 0.20 0.15\n",
+                ],
+                exit_code=0,
+            )
+            buf_ok = io.StringIO()
+            with patch("ssh_updater.application.cli.is_within_window", return_value=(False, "Outside window")), \
+                 redirect_stdout(buf_ok):
+                code_ok = run_cli(
+                    ["--headless", "--health-check", "--db", str(db_path), "--json"],
+                    runner=SshAliasRunner(popen_factory=lambda *_a, **_kw: proc_healthy),
+                )
+            self.assertEqual(code_ok, 0)
+            data_ok = json.loads(buf_ok.getvalue())
+            self.assertEqual(data_ok["mode"], "health_check")
+            self.assertEqual(data_ok["summary"]["online"], 1)
+            self.assertEqual(data_ok["summary"]["alerts"], 0)
+
+            proc_warn = FakePopenProcess(
+                lines=[
+                    b"__HEALTH_OS__:Ubuntu 24.04\n",
+                    b"__HEALTH_DISK_PCT__:88\n",
+                    b"__HEALTH_DISK_FREE__:3000MB\n",
+                    b"__HEALTH_MEM_PCT__:60\n",
+                    b"__HEALTH_MEM_SUM__:2400/4000MB\n",
+                ],
+                exit_code=0,
+            )
+            buf_warn = io.StringIO()
+            with patch("ssh_updater.application.cli.notify_health_summary") as mock_notify, \
+                 redirect_stdout(buf_warn):
+                code_warn = run_cli(
+                    ["--headless", "--health-check", "--db", str(db_path), "--notify", "--json"],
+                    runner=SshAliasRunner(popen_factory=lambda *_a, **_kw: proc_warn),
+                )
+            self.assertEqual(code_warn, 1)
+            self.assertEqual(mock_notify.call_count, 1)
+            data_warn = json.loads(buf_warn.getvalue())
+            self.assertEqual(data_warn["summary"]["warning"], 1)
+            self.assertEqual(data_warn["summary"]["alerts"], 1)
+
 
 class TestDesktopUI(unittest.TestCase):
     def test_fleet_preview_skips_table_headers(self) -> None:

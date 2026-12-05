@@ -7,6 +7,7 @@ import html
 from pathlib import Path
 
 from ssh_updater.domain.models import RunLogEntry
+from ssh_updater.domain.package_diff import format_package_diffs
 
 
 def export_logs_html(
@@ -33,9 +34,10 @@ def export_logs_html(
         else:
             badge_cls = "badge-muted"
 
+        formatted_pkgs = format_package_diffs(entry.packages, entry.distro) if entry.packages else []
         pkgs_html = (
-            "<br>".join(html.escape(p) for p in entry.packages)
-            if entry.packages
+            "<br>".join(html.escape(p) for p in formatted_pkgs)
+            if formatted_pkgs
             else "-"
         )
         reboot_label = "YES" if entry.reboot_required else "No"

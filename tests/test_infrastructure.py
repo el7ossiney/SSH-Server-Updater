@@ -1,6 +1,6 @@
 """Unit tests for SQLite persistence, DPAPI secrets, notifier, scheduler, profiles, and self-updater."""
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -25,18 +25,20 @@ from test_helpers import (  # noqa: E402
 )
 
 from ssh_updater import resolve_data_dir  # noqa: E402
-from ssh_updater.domain.models import RunLogEntry, ServerRunResult, ServerTarget  # noqa: E402
+from ssh_updater.domain.models import RunLogEntry, ServerHealthSnapshot, ServerRunResult, ServerTarget  # noqa: E402
 import ssh_updater.infrastructure.db_store as db_store_module  # noqa: E402
 from ssh_updater.infrastructure.db_store import DatabaseStore  # noqa: E402
 from ssh_updater.infrastructure.notifier import (  # noqa: E402
     NotificationConfig,
     notify_batch_summary,
+    notify_health_summary,
     save_notification_config,
     send_webhook,
     validate_https_url,
 )
 from ssh_updater.infrastructure.profile_io import export_profile, import_profile  # noqa: E402
 from ssh_updater.infrastructure.scheduler import (  # noqa: E402
+    DEFAULT_HEALTH_TASK_NAME,
     ScheduleSpec,
     build_command_parts,
     install_schedule,
@@ -47,6 +49,18 @@ from ssh_updater.infrastructure.scheduler import (  # noqa: E402
 )
 from ssh_updater.infrastructure.secret_box import protect_secret, unprotect_secret  # noqa: E402
 from ssh_updater.infrastructure.ssh_runner import SshAliasRunner  # noqa: E402
+from ssh_updater.infrastructure.ssl_checker import (  # noqa: E402
+    SslCertResult,
+    check_tls_endpoint,
+    parse_letsencrypt_probe_entries,
+    parse_tls_endpoints,
+    summarize_ssl_results,
+)
+from ssh_updater.infrastructure.terminal_launcher import (  # noqa: E402
+    build_terminal_command,
+    open_ssh_terminal,
+    validate_ssh_alias,
+)
 from ssh_updater.infrastructure.update_checker import (  # noqa: E402
     ReleaseInfo,
     check_latest_release,
@@ -260,6 +274,26 @@ class TestDatabaseStore(unittest.TestCase):
             store.update_server(fedora_id, "fedora1", None, True, distro="arch")
             updated = [s for s in store.list_servers() if s.id == fedora_id][0]
             self.assertEqual(updated.distro, "arch")
+
+            run_id = store.record_run(
+                RunLogEntry(
+                    alias="fedora1",
+                    action="update",
+                    batch_id="b-diff",
+                    started_at="2026-12-05 23:00:00",
+                    finished_at="2026-12-05 23:00:10",
+                    duration_sec=10.0,
+                    status="upgraded",
+                    success=True,
+                    updates_found=1,
+                    upgraded=True,
+                    packages=["nginx.x86_64 1.24.0-1.el9 -> 1.26.0-1.el9 appstream"],
+                    distro="rhel_fedora",
+                )
+            )
+            fetched_run = store.get_log_by_id(run_id)
+            assert fetched_run is not None
+            self.assertEqual(fetched_run.distro, "rhel_fedora")
 
     def test_db_groups_migration_prune_and_exports(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -617,6 +651,36 @@ class TestInfrastructureServices(unittest.TestCase):
         self.assertTrue(ok_alert)
         self.assertEqual(len(sent_requests), before_count + 1)
 
+        ok_h_skip, msg_h_skip = notify_health_summary(
+            NotificationConfig(
+                webhook_type="slack",
+                webhook_url="https://hooks.slack.com/services/T/B/X",
+                only_on_alert=True,
+            ),
+            [ServerHealthSnapshot(alias="web1", success=True, disk_used_pct=40, mem_used_pct=50)],
+            opener=fake_opener,
+        )
+        self.assertTrue(ok_h_skip)
+        self.assertIn("Skipped", msg_h_skip)
+        self.assertEqual(len(sent_requests), before_count + 1)
+
+        ok_h_alert, _ = notify_health_summary(
+            NotificationConfig(
+                webhook_type="discord",
+                webhook_url="https://discord.com/api/webhooks/1/abc",
+                only_on_alert=True,
+            ),
+            [
+                ServerHealthSnapshot(alias="web1", success=True, disk_used_pct=88, mem_used_pct=40),
+                ServerHealthSnapshot(alias="db1", success=False, error_message="Timeout"),
+            ],
+            opener=fake_opener,
+        )
+        self.assertTrue(ok_h_alert)
+        self.assertEqual(len(sent_requests), before_count + 2)
+        self.assertIn("Disk 88%", sent_requests[-1][1]["content"])
+        self.assertIn("Offline", sent_requests[-1][1]["content"])
+
     def test_scheduler_validators_and_os_commands(self) -> None:
         with self.assertRaises(ValueError):
             validate_schedule_name("bad name!")
@@ -674,6 +738,146 @@ class TestInfrastructureServices(unittest.TestCase):
         self.assertTrue(ok_rl)
         self.assertNotIn("NightlyCheck", crontab_state["text"])
         self.assertIn("/usr/bin/other", crontab_state["text"])
+
+    def test_terminal_launcher_validation_and_commands(self) -> None:
+        self.assertEqual(validate_ssh_alias("prod-web.01"), "prod-web.01")
+        for bad in ("", "   ", "-oProxyCommand=id", "web1;rm -rf /", "web1 $(id)", "bad'alias"):
+            with self.assertRaises(ValueError):
+                validate_ssh_alias(bad)
+
+        win_wt = build_terminal_command(
+            "web1",
+            platform="win32",
+            which_fn=lambda n: r"C:\Apps\wt.exe" if n == "wt.exe" else None,
+        )
+        self.assertEqual(win_wt, [r"C:\Apps\wt.exe", "new-tab", "ssh", "--", "web1"])
+
+        win_ps = build_terminal_command(
+            "web1",
+            platform="win32",
+            which_fn=lambda n: r"C:\PS\powershell.exe" if n == "powershell.exe" else None,
+        )
+        self.assertEqual(win_ps[0], r"C:\PS\powershell.exe")
+        self.assertIn("ssh -- 'web1'", win_ps[-1])
+
+        win_cmd = build_terminal_command("web1", platform="win32", which_fn=lambda _n: None)
+        self.assertEqual(win_cmd, ["cmd.exe", "/k", "ssh", "--", "web1"])
+
+        mac_cmd = build_terminal_command("web1", platform="darwin")
+        self.assertEqual(mac_cmd[0], "osascript")
+        self.assertEqual(mac_cmd[-1], "web1")
+
+        linux_cmd = build_terminal_command(
+            "web1",
+            platform="linux",
+            which_fn=lambda n: "/usr/bin/gnome-terminal" if n == "gnome-terminal" else None,
+        )
+        self.assertEqual(linux_cmd, ["/usr/bin/gnome-terminal", "--", "ssh", "--", "web1"])
+
+        with self.assertRaises(RuntimeError):
+            build_terminal_command("web1", platform="linux", which_fn=lambda _n: None)
+
+        spawned: list[list[str]] = []
+        ok, msg = open_ssh_terminal(
+            "web1",
+            popen_factory=lambda cmd, **_kw: spawned.append(list(cmd)),
+            platform="win32",
+            which_fn=lambda _n: None,
+        )
+        self.assertTrue(ok)
+        self.assertIn("web1", msg)
+        self.assertEqual(spawned[0], ["cmd.exe", "/k", "ssh", "--", "web1"])
+
+        ok_bad, _ = open_ssh_terminal("-bad", popen_factory=lambda *_a, **_kw: None)
+        self.assertFalse(ok_bad)
+
+        health_spec = ScheduleSpec(
+            name=DEFAULT_HEALTH_TASK_NAME,
+            cadence="hourly",
+            time_hhmm="00:00",
+            group="Prod",
+            notify=True,
+            health_check=True,
+            check_only=True,
+            canary=True,
+        )
+        h_script = Path("/app/main.py")
+        h_parts = build_command_parts(health_spec, executable="/usr/bin/python3", main_script=h_script)
+        self.assertEqual(
+            h_parts,
+            ["/usr/bin/python3", str(h_script), "--headless", "--health-check", "--notify", "--group", "Prod"],
+        )
+
+    def test_ssl_checker_parsing_and_tls_endpoints_persistence(self) -> None:
+        self.assertEqual(
+            parse_tls_endpoints("https://Example.COM/path, api.site.com:8443, example.com:443"),
+            ["example.com", "api.site.com:8443"],
+        )
+        for bad in ("ftp://bad.com", "bad host", "site.com:99999", "site.com:abc"):
+            with self.assertRaises(ValueError):
+                parse_tls_endpoints(bad)
+
+        ref_now = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+        res_warn = check_tls_endpoint(
+            "api.example.com",
+            now=ref_now,
+            connector=lambda _h, _p, _t: {
+                "notAfter": "Dec 15 12:00:00 2026 GMT",
+                "subject": ((("commonName", "api.example.com"),),),
+                "issuer": ((("commonName", "R10"),),),
+            },
+        )
+        self.assertTrue(res_warn.success)
+        self.assertEqual(res_warn.days_remaining, 10)
+        self.assertEqual(res_warn.expires_at, "2026-12-15")
+        self.assertEqual(res_warn.subject, "api.example.com")
+
+        res_exp = check_tls_endpoint(
+            "old.example.com",
+            now=ref_now,
+            connector=lambda _h, _p, _t: {"notAfter": "Dec 01 12:00:00 2026 GMT"},
+        )
+        self.assertTrue(res_exp.success)
+        self.assertEqual(res_exp.days_remaining, -4)
+
+        def fail_conn(_h, _p, _t):
+            raise OSError("timed out")
+
+        res_err = check_tls_endpoint("down.example.com", now=ref_now, connector=fail_conn)
+        self.assertFalse(res_err.success)
+        self.assertIn("timed out", res_err.error_message)
+
+        le_results = parse_letsencrypt_probe_entries(
+            ["blog.example.com|Jan 20 12:00:00 2027 GMT", "badline"],
+            now=ref_now,
+        )
+        self.assertEqual(len(le_results), 1)
+        self.assertGreater(le_results[0].days_remaining or 0, 40)
+
+        min_d, summary = summarize_ssl_results([res_warn, le_results[0]])
+        self.assertEqual(min_d, 10)
+        self.assertEqual(summary, "10d (api.example.com)")
+
+        min_exp, summary_exp = summarize_ssl_results([res_exp, res_warn])
+        self.assertEqual(min_exp, -4)
+        self.assertEqual(summary_exp, "EXPIRED (old.example.com)")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db = DatabaseStore(tmp_dir / "ssl.db")
+            db.add_server(
+                "web-ssl",
+                "pw",
+                tls_endpoints=["example.com", "api.example.com:8443"],
+            )
+            srv = db.list_servers()[0]
+            self.assertEqual(srv.tls_endpoints, ["example.com", "api.example.com:8443"])
+
+            prof = tmp_dir / "ssl_profile.json"
+            export_profile(db, prof)
+            db2 = DatabaseStore(tmp_dir / "ssl2.db")
+            import_profile(db2, prof)
+            self.assertEqual(db2.list_servers()[0].tls_endpoints, ["example.com", "api.example.com:8443"])
 
     def test_profile_export_import_excludes_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

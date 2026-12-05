@@ -7,6 +7,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Callable
 import webbrowser
 
+from ssh_updater.domain.package_diff import build_rollback_hint, format_package_diffs
 from ssh_updater.infrastructure.db_store import DatabaseStore
 from ssh_updater.ui.theme import (
     ACCENT_INFO,
@@ -46,6 +47,7 @@ class HistoryView:
 
         self.var_filter = tk.StringVar(value="All")
         self.var_search = tk.StringVar(value="")
+        self._current_rollback_hint = ""
 
         self._build(parent)
 
@@ -157,6 +159,16 @@ class HistoryView:
             padx=10,
             pady=3,
         ).pack(side="right")
+        self.btn_copy_rollback = make_button(
+            dhdr,
+            "Copy Rollback Hint",
+            self._on_copy_rollback_hint,
+            variant="ghost",
+            padx=10,
+            pady=3,
+        )
+        self.btn_copy_rollback.configure(state="disabled")
+        self.btn_copy_rollback.pack(side="right", padx=(0, 6))
 
         detail_wrap = tk.Frame(detail_card, bg=BG_TERMINAL, highlightthickness=1, highlightbackground=BORDER)
         detail_wrap.grid(row=1, column=0, sticky="nsew")
@@ -241,9 +253,10 @@ class HistoryView:
 
             updates_text = "-" if entry.action == "reboot" else str(entry.updates_found)
             if entry.packages:
-                pkg_preview = ", ".join(entry.packages[:2])
-                if len(entry.packages) > 2:
-                    pkg_preview += f" (+{len(entry.packages) - 2} more)"
+                formatted_pkgs = format_package_diffs(entry.packages, entry.distro)
+                pkg_preview = ", ".join(formatted_pkgs[:2])
+                if len(formatted_pkgs) > 2:
+                    pkg_preview += f" (+{len(formatted_pkgs) - 2} more)"
             else:
                 pkg_preview = "-"
             self.tree.insert(
@@ -285,10 +298,21 @@ class HistoryView:
             header_lines.append(f"Reboot Packages: {', '.join(entry.reboot_packages)}")
         if entry.error_message:
             header_lines.append(f"Error: {entry.error_message}")
+        rollback_hint = ""
         if entry.packages:
-            header_lines.append(f"Updated / Available Packages ({len(entry.packages)}):")
-            for pkg_line in entry.packages:
+            formatted_pkgs = format_package_diffs(entry.packages, entry.distro)
+            header_lines.append(f"Package Changes ({len(formatted_pkgs)}):")
+            for pkg_line in formatted_pkgs:
                 header_lines.append(f"  - {pkg_line}")
+            if entry.upgraded:
+                rollback_hint = build_rollback_hint(entry.distro, entry.packages)
+                if rollback_hint:
+                    header_lines.append("")
+                    header_lines.append("Rollback Hint (best-effort):")
+                    header_lines.extend(f"  {ln}" for ln in rollback_hint.splitlines())
+
+        self._current_rollback_hint = rollback_hint
+        self.btn_copy_rollback.configure(state="normal" if rollback_hint else "disabled")
         header_lines.append("-" * 72)
         full_text = "\n".join(header_lines) + "\n" + (entry.output_log or "(no output captured)")
 
@@ -296,6 +320,13 @@ class HistoryView:
         self.detail_text.delete("1.0", tk.END)
         self.detail_text.insert("1.0", full_text)
         self.detail_text.configure(state="disabled")
+
+    def _on_copy_rollback_hint(self) -> None:
+        if not self._current_rollback_hint:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self._current_rollback_hint)
+        self._set_banner("Copied best-effort rollback command hint to clipboard.", BG_SURFACE, FG_INFO, ACCENT_INFO)
 
     def _on_export_logs(self, fmt: str) -> None:
         selected_filter = self.var_filter.get()

@@ -98,29 +98,45 @@ SSH-Server-Updater/
 ├── ssh_updater/
 │   ├── __init__.py              # Version & path helpers
 │   ├── domain/
-│   │   ├── models.py            # Dataclasses (ServerTarget, RunLogEntry, Fleet/Health)
 │   │   ├── distros.py           # Distro scripts, exclusions, health probe, disk preflight
-│   │   └── maintenance.py       # Allowed update window validation & overnight logic
+│   │   ├── health.py            # Health & SSL threshold classification helpers
+│   │   ├── maintenance.py       # Allowed update window validation & overnight logic
+│   │   ├── models.py            # Dataclasses (ServerTarget, RunLogEntry, Fleet/Health)
+│   │   ├── package_diff.py      # Package diff (old -> new) & rollback command hints
+│   │   ├── services.py          # Systemd service inspection, logs, and restart scripts
+│   │   └── ssh_config.py        # Configurable SSH timeout, keepalive & retry settings
 │   ├── infrastructure/
-│   │   ├── db_store.py          # SQLite persistence, migrations & command snippets
+│   │   ├── db_schema.py         # SQLite schema DDL, migrations & default snippets
+│   │   ├── db_store.py          # SQLite persistence & retention cleanup
 │   │   ├── env_loader.py        # Legacy .env target loader
+│   │   ├── log_exporters.py     # CSV / TXT / HTML log export adapters
 │   │   ├── notifier.py          # Desktop notifications & Discord/Slack/Telegram webhooks
 │   │   ├── profile_io.py        # Non-secret JSON profile export/import
 │   │   ├── report_html.py       # Self-contained HTML5 audit report renderer
 │   │   ├── scheduler.py         # Windows Task Scheduler & POSIX crontab helper
 │   │   ├── secret_box.py        # DPAPI (Windows), Keychain (macOS), libsecret (Linux)
 │   │   ├── ssh_config_parser.py # ~/.ssh/config alias discovery
-│   │   ├── ssh_runner.py        # OpenSSH execution, hooks, adhoc, health & scrubbing
-│   │   └── update_checker.py    # GitHub Releases version checker & SHA-256 verifier
+│   │   ├── ssh_parsers.py       # Stream marker parser & transient error classification
+│   │   ├── ssh_runner.py        # OpenSSH execution, hooks, services, health & scrubbing
+│   │   ├── ssl_checker.py       # TLS & Let's Encrypt certificate expiry checker
+│   │   ├── terminal_launcher.py # Cross-platform interactive SSH terminal launcher
+│   │   └── update_checker.py    # GitHub Releases version checker, ETag & SHA-256 verifier
 │   ├── application/
 │   │   ├── batch_runner.py      # Shared parallel workers, fleet & health sweep
 │   │   └── cli.py               # Headless CLI argument parser & runner
 │   └── ui/
-│       ├── app.py               # Tkinter desktop application & navigation
-│       ├── dialogs.py           # Modal dialogs (Server, Groups, Import, Schedule, Settings)
-│       └── theme.py             # Color palette & ttk styles
+│       ├── app.py               # Thin Tkinter desktop shell composing views & controllers
+│       ├── batch_controller.py  # Batch execution, connection test & rolling reboot flow
+│       ├── update_controller.py # Live ETag update bar & verified self-updater
+│       ├── theme.py             # Color palette & ttk styles
+│       ├── dialogs/             # Modal dialogs (Server, Groups, Import, Schedule, Services, Settings)
+│       └── views/               # Dashboard, Fleet Console, Health & Inventory, Logs History
 └── tests/
-    └── test_updater.py          # Unit test suite
+    ├── test_helpers.py          # Shared fake process & CI secret helpers
+    ├── test_domain.py           # Domain rules, distros, health, services & package diffs
+    ├── test_infrastructure.py   # SQLite, secrets, notifier, scheduler, SSL & terminal launcher
+    ├── test_ssh_and_batch.py    # SSH runner, retries, services & batch orchestration
+    └── test_cli_and_ui.py       # Headless CLI, maintenance window & desktop UI controllers
 ```
 
 ## Running Tests

@@ -9,10 +9,12 @@ from tkinter import ttk
 
 from ssh_updater import APP_VERSION, resolve_app_dir, resolve_data_dir, resource_path
 from ssh_updater.application.cli import run_cli
+from ssh_updater.domain.ssh_config import load_ssh_runtime_settings
 from ssh_updater.infrastructure.db_store import DatabaseStore
 from ssh_updater.infrastructure.ssh_runner import SshAliasRunner
+from ssh_updater.infrastructure.terminal_launcher import open_ssh_terminal
 from ssh_updater.ui.batch_controller import BatchController
-from ssh_updater.ui.dialogs import ScheduleDialog, SettingsDialog
+from ssh_updater.ui.dialogs import ScheduleDialog, ServicesDialog, SettingsDialog
 from ssh_updater.ui.theme import (
     ACCENT_INFO,
     BG_CANVAS,
@@ -20,6 +22,7 @@ from ssh_updater.ui.theme import (
     BG_RAIL,
     BG_SUCCESS,
     BG_SURFACE,
+    BG_WARNING,
     BORDER,
     FG_ERROR,
     FG_INFO,
@@ -69,6 +72,7 @@ class SshUpdaterApp:
         self.db_path = DB_PATH if db_path is None else db_path
         self.db = DatabaseStore(self.db_path)
         self.runner = SshAliasRunner()
+        self.runner.configure(load_ssh_runtime_settings(self.db))
         self.ui_queue: queue.Queue = queue.Queue()
         self.cancel_event = threading.Event()
         self.is_running = False
@@ -347,6 +351,11 @@ class SshUpdaterApp:
         self.view_history = tk.Frame(self.view_host, bg=BG_CANVAS)
         self.view_history.grid(row=0, column=0, sticky="nsew")
 
+        server_actions = {
+            "open_terminal": self._open_ssh_terminal,
+            "inspect_services": self._open_services_dialog,
+            "copy_alias": self._copy_alias,
+        }
         self.dashboard_view = DashboardView(
             parent=self.view_dashboard,
             root=self.root,
@@ -364,6 +373,7 @@ class SshUpdaterApp:
                 "reboot_selected": lambda: self.batch_ctrl.reboot_selected(),
                 "rolling_reboot": lambda: self.batch_ctrl.rolling_reboot(),
             },
+            server_actions=server_actions,
         )
         self.history_view = HistoryView(
             parent=self.view_history,
@@ -401,6 +411,7 @@ class SshUpdaterApp:
             is_running=lambda: self.is_running,
             set_running=self._set_running,
             set_banner=self._set_banner,
+            server_actions=server_actions,
         )
         self.health_view = HealthView(
             parent=self.view_health,
@@ -414,7 +425,28 @@ class SshUpdaterApp:
             is_running=lambda: self.is_running,
             set_running=self._set_running,
             set_banner=self._set_banner,
+            server_actions=server_actions,
         )
+
+    def _open_ssh_terminal(self, alias: str) -> None:
+        ok, msg = open_ssh_terminal(alias)
+        if ok:
+            self._set_banner(msg, BG_INFO, FG_INFO, ACCENT_INFO)
+        else:
+            self._set_banner(msg, BG_WARNING, FG_WARNING, ACCENT_INFO)
+
+    def _open_services_dialog(self, alias: str) -> None:
+        target = next((s for s in self.db.list_servers(only_enabled=False) if s.alias == alias), None)
+        if target is None:
+            self._set_banner(f"Server '{alias}' not found in database.", BG_WARNING, FG_WARNING, ACCENT_INFO)
+            return
+        dlg = ServicesDialog(self.root, target, self.runner)
+        self.root.wait_window(dlg)
+
+    def _copy_alias(self, alias: str) -> None:
+        self.root.clipboard_clear()
+        self.root.clipboard_append(alias)
+        self._set_banner(f"Copied alias '{alias}' to clipboard.", BG_SURFACE, FG_INFO, ACCENT_INFO)
 
     def _set_running(self, running: bool) -> None:
         self.is_running = running
@@ -478,6 +510,8 @@ class SshUpdaterApp:
     def _on_open_settings(self) -> None:
         dlg = SettingsDialog(self.root, self.db)
         self.root.wait_window(dlg)
+        if getattr(dlg, "saved", False):
+            self.runner.configure(load_ssh_runtime_settings(self.db))
         if getattr(dlg, "profile_imported", False):
             self.dashboard_view.reload_servers_table()
 

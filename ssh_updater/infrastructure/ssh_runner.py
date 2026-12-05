@@ -18,10 +18,20 @@ from ssh_updater.domain.models import (
     ServerRunResult,
     ServerTarget,
 )
+from ssh_updater.domain.services import (
+    DEFAULT_MONITORED_SERVICES,
+    ServicesSnapshot,
+    build_service_logs_script,
+    build_service_restart_script,
+    build_services_inspect_script,
+    parse_services_output,
+)
+from ssh_updater.domain.ssh_config import SshRuntimeSettings, validate_ssh_runtime_settings
 from ssh_updater.infrastructure.ssh_parsers import (
     UpdateStreamParser,
     classify_error,
     is_ssh_or_sudo_auth_error,
+    is_transient_network_error,
     parse_health_snapshot_output,
     scrub_secret,
 )
@@ -34,26 +44,58 @@ class SshAliasRunner:
         self,
         ssh_executable: str = "ssh",
         popen_factory: Callable[..., Any] = subprocess.Popen,
+        connect_timeout: int = 15,
+        max_retries: int = 0,
+        retry_delay_sec: float = 2.0,
+        server_alive_interval: int = 30,
     ) -> None:
         self.ssh_executable = ssh_executable
         self._popen_factory = popen_factory
         self._proc_lock = threading.Lock()
         self._active_procs: dict[int, Any] = {}
+        self.connect_timeout = 15
+        self.max_retries = 0
+        self.retry_delay_sec = 2.0
+        self.server_alive_interval = 30
+        self.configure(
+            SshRuntimeSettings(
+                connect_timeout=connect_timeout,
+                max_retries=max_retries,
+                retry_delay_sec=retry_delay_sec,
+                server_alive_interval=server_alive_interval,
+            )
+        )
+
+    def configure(self, settings: SshRuntimeSettings) -> None:
+        """Apply validated runtime SSH connection and retry settings."""
+        norm = validate_ssh_runtime_settings(settings)
+        self.connect_timeout = norm.connect_timeout
+        self.max_retries = norm.max_retries
+        self.retry_delay_sec = norm.retry_delay_sec
+        self.server_alive_interval = norm.server_alive_interval
 
     def _build_ssh_command(self, alias: str, remote_cmd: str) -> list[str]:
-        return [
+        cmd = [
             self.ssh_executable,
             "-T",
             "-o",
             "BatchMode=yes",
             "-o",
-            "ConnectTimeout=15",
+            f"ConnectTimeout={self.connect_timeout}",
             "-o",
             "StrictHostKeyChecking=accept-new",
-            "--",
-            alias,
-            remote_cmd,
         ]
+        if self.server_alive_interval > 0:
+            cmd.extend(
+                [
+                    "-o",
+                    f"ServerAliveInterval={self.server_alive_interval}",
+                    "-o",
+                    "ServerAliveCountMax=3",
+                ]
+            )
+        cmd.extend(["--", alias, remote_cmd])
+        return cmd
 
     @staticmethod
     def _wrap_remote_command(script_or_cmd: str, sudo_password: str, shell_wrap: bool) -> str:
@@ -161,6 +203,30 @@ class SshAliasRunner:
             done_event.set()
             watcher.join(timeout=0.5)
 
+    def _run_with_transient_retry(
+        self,
+        attempt_fn: Callable[[], tuple[bool, int, str, Any]],
+        cancel_event: threading.Event,
+        on_retry: Callable[[int, int], None] | None = None,
+    ) -> Any:
+        """Retry an idempotent/pre-mutation SSH step on transient transport errors only."""
+        max_attempts = 1 + max(0, int(self.max_retries))
+        for attempt in range(1, max_attempts + 1):
+            can_retry, exit_code, output_text, payload = attempt_fn()
+            if (
+                can_retry
+                and attempt < max_attempts
+                and not cancel_event.is_set()
+                and is_transient_network_error(output_text, exit_code)
+            ):
+                if on_retry is not None:
+                    on_retry(attempt, max_attempts)
+                if cancel_event.wait(self.retry_delay_sec):
+                    return payload
+                continue
+            return payload
+        return payload  # pragma: no cover
+
     def run_server(
         self,
         target: ServerTarget,
@@ -210,26 +276,50 @@ class SshAliasRunner:
         remote_cmd = self._wrap_remote_command(remote_script, target.sudo_password, shell_wrap=True)
         cmd = self._build_ssh_command(alias, remote_cmd)
 
-        parser = UpdateStreamParser(check_only=check_only, on_stage=on_stage)
-        captured_lines: list[str] = []
+        def run_attempt() -> tuple[bool, int, str, tuple[int, UpdateStreamParser, list[str]] | ServerRunResult]:
+            parser = UpdateStreamParser(check_only=check_only, on_stage=on_stage)
+            captured_lines: list[str] = []
 
-        def handle_line(line: str) -> None:
-            if parser.feed(line):
-                return
-            captured_lines.append(line)
-            on_output(line)
+            def handle_line(line: str) -> None:
+                if parser.feed(line):
+                    return
+                captured_lines.append(line)
+                on_output(line)
 
-        on_stage("connecting")
-        try:
-            exit_code = self._run_process(cmd, target.sudo_password, handle_line, cancel_event)
-        except Exception as exc:
-            return ServerRunResult(
-                alias=alias,
-                success=False,
-                error_message=f"Failed to start ssh: {exc}",
-                check_only=check_only,
-                packages=parser.updated_packages,
+            on_stage("connecting")
+            try:
+                exit_code = self._run_process(cmd, target.sudo_password, handle_line, cancel_event)
+            except Exception as exc:
+                err_res = ServerRunResult(
+                    alias=alias,
+                    success=False,
+                    error_message=f"Failed to start ssh: {exc}",
+                    check_only=check_only,
+                    packages=parser.updated_packages,
+                )
+                return False, 1, "", err_res
+
+            raw_text = "".join(captured_lines)
+            can_retry = (
+                exit_code != 0
+                and not cancel_event.is_set()
+                and not parser.upgrade_started
+                and not parser.upgraded
+                and parser.low_disk_info is None
             )
+            return can_retry, exit_code, raw_text, (exit_code, parser, captured_lines)
+
+        def notify_retry(attempt: int, max_attempts: int) -> None:
+            on_output(
+                f"\n[RETRY] Transient SSH error on '{alias}' (attempt {attempt}/{max_attempts - 1}), retrying in {self.retry_delay_sec:.1f}s...\n"
+            )
+
+        outcome = self._run_with_transient_retry(run_attempt, cancel_event, on_retry=notify_retry)
+        if isinstance(outcome, ServerRunResult):
+            return outcome
+
+        exit_code, parser, captured_lines = outcome
+        resolved_distro = parser.detected_distro or target.distro
 
         if cancel_event.is_set():
             return ServerRunResult(
@@ -243,6 +333,7 @@ class SshAliasRunner:
                 cancelled=True,
                 check_only=parser.was_check_only,
                 packages=parser.updated_packages,
+                distro=resolved_distro,
             )
 
         if exit_code != 0:
@@ -262,6 +353,7 @@ class SshAliasRunner:
                 error_message=error_msg,
                 check_only=parser.was_check_only,
                 packages=parser.updated_packages,
+                distro=resolved_distro,
             )
 
         health_ok: bool | None = None
@@ -284,6 +376,7 @@ class SshAliasRunner:
                     health_ok=False,
                     health_message=health_message,
                     packages=parser.updated_packages,
+                    distro=resolved_distro,
                 )
 
         return ServerRunResult(
@@ -297,6 +390,7 @@ class SshAliasRunner:
             health_ok=health_ok,
             health_message=health_message,
             packages=parser.updated_packages,
+            distro=resolved_distro,
         )
 
     def _run_hook_command(
@@ -443,35 +537,45 @@ class SshAliasRunner:
             build_test_connection_script(), target.sudo_password, shell_wrap=True
         )
         cmd = self._build_ssh_command(alias, remote_cmd)
-        probe = {"distro": "", "os": "", "disk": ""}
-        captured_lines: list[str] = []
 
-        def handle_line(line: str) -> None:
-            stripped = line.rstrip("\r\n")
-            if stripped.startswith("__DISTRO__:"):
-                probe["distro"] = stripped.split(":", 1)[1].strip()
-            elif stripped.startswith("__OS__:"):
-                probe["os"] = stripped.split(":", 1)[1].strip()
-            elif stripped.startswith("__DISK_FREE__:"):
-                probe["disk"] = stripped.split(":", 1)[1].strip()
-            else:
-                captured_lines.append(line)
-                on_output(line)
+        def run_attempt() -> tuple[bool, int, str, tuple[bool, str, str]]:
+            probe = {"distro": "", "os": "", "disk": ""}
+            captured_lines: list[str] = []
 
-        try:
-            exit_code = self._run_process(cmd, target.sudo_password, handle_line, cancel_event)
-        except Exception as exc:
-            return False, f"Failed to start ssh: {exc}", ""
+            def handle_line(line: str) -> None:
+                stripped = line.rstrip("\r\n")
+                if stripped.startswith("__DISTRO__:"):
+                    probe["distro"] = stripped.split(":", 1)[1].strip()
+                elif stripped.startswith("__OS__:"):
+                    probe["os"] = stripped.split(":", 1)[1].strip()
+                elif stripped.startswith("__DISK_FREE__:"):
+                    probe["disk"] = stripped.split(":", 1)[1].strip()
+                else:
+                    captured_lines.append(line)
+                    on_output(line)
 
-        if cancel_event.is_set():
-            return False, "Connection test cancelled.", ""
-        if exit_code != 0:
-            return False, classify_error("".join(captured_lines), exit_code), ""
+            try:
+                exit_code = self._run_process(cmd, target.sudo_password, handle_line, cancel_event)
+            except Exception as exc:
+                return False, 1, "", (False, f"Failed to start ssh: {exc}", "")
 
-        os_part = probe["os"] or "Linux"
-        distro_part = probe["distro"] or "unknown"
-        disk_part = probe["disk"] or "?"
-        return True, f"Connected — {os_part} ({distro_part}), {disk_part} free on /, sudo verified.", probe["distro"]
+            if cancel_event.is_set():
+                return False, exit_code, "", (False, "Connection test cancelled.", "")
+            raw = "".join(captured_lines)
+            if exit_code != 0:
+                return True, exit_code, raw, (False, classify_error(raw, exit_code), "")
+
+            os_part = probe["os"] or "Linux"
+            distro_part = probe["distro"] or "unknown"
+            disk_part = probe["disk"] or "?"
+            return (
+                False,
+                0,
+                raw,
+                (True, f"Connected — {os_part} ({distro_part}), {disk_part} free on /, sudo verified.", probe["distro"]),
+            )
+
+        return self._run_with_transient_retry(run_attempt, cancel_event)
 
     def run_adhoc_command(
         self,
@@ -571,29 +675,153 @@ class SshAliasRunner:
 
         remote_cmd = f"sh -c '{build_health_snapshot_script()}'"
         cmd = self._build_ssh_command(alias, remote_cmd)
-        data: dict[str, str] = {}
-        captured_lines: list[str] = []
 
-        def handle_line(line: str) -> None:
-            stripped = line.rstrip("\r\n")
-            if stripped.startswith("__HEALTH_") and ":" in stripped:
-                key, val = stripped.split(":", 1)
-                data[key] = val.strip()
-            else:
-                captured_lines.append(line)
+        def run_attempt() -> tuple[bool, int, str, ServerHealthSnapshot]:
+            data: dict[str, str] = {}
+            ssl_entries: list[str] = []
+            captured_lines: list[str] = []
 
-        try:
-            exit_code = self._run_process(cmd, "", handle_line, cancel_event)
-        except Exception as exc:
-            return ServerHealthSnapshot(
-                alias=alias, success=False, error_message=f"Failed to start ssh: {exc}", checked_at=checked_at
+            def handle_line(line: str) -> None:
+                stripped = line.rstrip("\r\n")
+                if stripped.startswith("__HEALTH_SSL__:") and "|" in stripped:
+                    ssl_entries.append(stripped.split(":", 1)[1].strip())
+                elif stripped.startswith("__HEALTH_") and ":" in stripped:
+                    key, val = stripped.split(":", 1)
+                    data[key] = val.strip()
+                else:
+                    captured_lines.append(line)
+
+            try:
+                exit_code = self._run_process(cmd, "", handle_line, cancel_event)
+            except Exception as exc:
+                snap = ServerHealthSnapshot(
+                    alias=alias, success=False, error_message=f"Failed to start ssh: {exc}", checked_at=checked_at
+                )
+                return False, 1, "", snap
+
+            raw = "".join(captured_lines)
+            snap = parse_health_snapshot_output(
+                alias=alias,
+                data=data,
+                captured_output=raw,
+                exit_code=exit_code,
+                checked_at=checked_at,
+                cancelled=cancel_event.is_set(),
+                ssl_entries=ssl_entries,
             )
+            can_retry = exit_code != 0 and not cancel_event.is_set()
+            return can_retry, exit_code, raw, snap
 
-        return parse_health_snapshot_output(
-            alias=alias,
-            data=data,
-            captured_output="".join(captured_lines),
-            exit_code=exit_code,
-            checked_at=checked_at,
-            cancelled=cancel_event.is_set(),
-        )
+        return self._run_with_transient_retry(run_attempt, cancel_event)
+
+    def inspect_services(
+        self,
+        target: ServerTarget,
+        cancel_event: threading.Event,
+        services: tuple[str, ...] = DEFAULT_MONITORED_SERVICES,
+    ) -> ServicesSnapshot:
+        """Inspect monitored systemd services and failed units on a target server."""
+        alias = target.alias.strip()
+        if not alias:
+            return ServicesSnapshot(alias=alias, success=False, error_message="Empty SSH alias.")
+        if cancel_event.is_set():
+            return ServicesSnapshot(alias=alias, success=False, error_message="Operation cancelled.")
+
+        remote_cmd = f"sh -c '{build_services_inspect_script(services)}'"
+        cmd = self._build_ssh_command(alias, remote_cmd)
+
+        def run_attempt() -> tuple[bool, int, str, ServicesSnapshot]:
+            lines: list[str] = []
+
+            def handle_line(line: str) -> None:
+                lines.append(line)
+
+            try:
+                exit_code = self._run_process(cmd, "", handle_line, cancel_event)
+            except Exception as exc:
+                snap = ServicesSnapshot(alias=alias, success=False, error_message=f"Failed to start ssh: {exc}")
+                return False, 1, "", snap
+
+            raw = "".join(lines)
+            if cancel_event.is_set():
+                return False, exit_code, raw, ServicesSnapshot(
+                    alias=alias, success=False, error_message="Operation cancelled."
+                )
+            err = classify_error(raw, exit_code) if exit_code != 0 else ""
+            snap = parse_services_output(alias, raw, exit_code, error_message=err)
+            return exit_code != 0, exit_code, raw, snap
+
+        return self._run_with_transient_retry(run_attempt, cancel_event)
+
+    def fetch_service_logs(
+        self,
+        target: ServerTarget,
+        service_name: str,
+        cancel_event: threading.Event,
+        lines: int = 50,
+    ) -> tuple[bool, str]:
+        """Fetch last N journalctl lines for a validated service."""
+        alias = target.alias.strip()
+        if not alias:
+            return False, "Empty SSH alias."
+        try:
+            script = build_service_logs_script(service_name, lines=lines)
+        except ValueError as exc:
+            return False, str(exc)
+
+        remote_cmd = self._wrap_remote_command(script, target.sudo_password, shell_wrap=True)
+        cmd = self._build_ssh_command(alias, remote_cmd)
+        captured: list[str] = []
+        try:
+            exit_code = self._run_process(
+                cmd,
+                target.sudo_password,
+                lambda ln: captured.append(scrub_secret(ln, target.sudo_password)),
+                cancel_event,
+            )
+        except Exception as exc:
+            return False, f"Failed to start ssh: {exc}"
+
+        output_text = scrub_secret("".join(captured), target.sudo_password)
+        if cancel_event.is_set():
+            return False, "Operation cancelled."
+        if exit_code != 0:
+            return False, output_text.strip() or classify_error(output_text, exit_code)
+        return True, output_text or "(No journal entries found for this unit.)"
+
+    def restart_service(
+        self,
+        target: ServerTarget,
+        service_name: str,
+        cancel_event: threading.Event,
+    ) -> tuple[bool, str]:
+        """Restart a validated systemd service via sudo and verify it becomes active."""
+        alias = target.alias.strip()
+        if not alias:
+            return False, "Empty SSH alias."
+        try:
+            script = build_service_restart_script(service_name)
+        except ValueError as exc:
+            return False, str(exc)
+
+        remote_cmd = self._wrap_remote_command(script, target.sudo_password, shell_wrap=True)
+        cmd = self._build_ssh_command(alias, remote_cmd)
+        captured: list[str] = []
+        try:
+            exit_code = self._run_process(
+                cmd,
+                target.sudo_password,
+                lambda ln: captured.append(scrub_secret(ln, target.sudo_password)),
+                cancel_event,
+            )
+        except Exception as exc:
+            return False, f"Failed to start ssh: {exc}"
+
+        output_text = scrub_secret("".join(captured), target.sudo_password)
+        if cancel_event.is_set():
+            return False, "Restart cancelled."
+        if exit_code != 0:
+            return False, classify_error(output_text, exit_code) if is_ssh_or_sudo_auth_error(output_text) else (
+                output_text.strip() or f"Restart failed with exit code {exit_code}."
+            )
+        return True, f"Service '{service_name.strip()}' restarted successfully ({output_text.strip() or 'active'})."

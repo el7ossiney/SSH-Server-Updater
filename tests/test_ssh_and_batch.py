@@ -24,6 +24,7 @@ from ssh_updater.domain.distros import build_health_snapshot_script  # noqa: E40
 from ssh_updater.domain.models import RunLogEntry, ServerTarget  # noqa: E402
 from ssh_updater.infrastructure.db_store import DatabaseStore  # noqa: E402
 from ssh_updater.infrastructure.ssh_runner import SshAliasRunner  # noqa: E402
+from ssh_updater.infrastructure.ssl_checker import SslCertResult  # noqa: E402
 
 
 def setUpModule() -> None:
@@ -640,6 +641,114 @@ class TestSshAliasRunner(unittest.TestCase):
             assert fetched is not None
             self.assertEqual(fetched.packages, res_ok.packages)
 
+    def test_transient_retry_behavior_and_fail_fast(self) -> None:
+        captured_cmds: list[list[str]] = []
+        procs_retry = [
+            FakePopenProcess(lines=[b"ssh: connect to host web1: Connection timed out\n"], exit_code=255),
+            FakePopenProcess(lines=[b"__STAGE__:UPDATE\n__NO_UPDATES__\n__NO_REBOOT__\n"], exit_code=0),
+        ]
+
+        def retry_factory(cmd, **_kwargs):
+            captured_cmds.append(list(cmd))
+            return procs_retry.pop(0)
+
+        runner = SshAliasRunner(
+            popen_factory=retry_factory,
+            connect_timeout=22,
+            max_retries=1,
+            retry_delay_sec=0.5,
+            server_alive_interval=40,
+        )
+        outputs: list[str] = []
+        res = runner.run_server(
+            ServerTarget(alias="web1", sudo_password="pw"),
+            on_output=outputs.append,
+            on_stage=lambda _s: None,
+            cancel_event=threading.Event(),
+        )
+        self.assertTrue(res.success)
+        self.assertEqual(len(captured_cmds), 2)
+        self.assertIn("ConnectTimeout=22", captured_cmds[0])
+        self.assertIn("ServerAliveInterval=40", captured_cmds[0])
+        self.assertIn("[RETRY]", "".join(outputs))
+
+        # Auth failure must fail fast without retrying
+        auth_calls = 0
+
+        def auth_factory(*_a, **_kw):
+            nonlocal auth_calls
+            auth_calls += 1
+            return FakePopenProcess(lines=[b"Permission denied (publickey).\n"], exit_code=255)
+
+        auth_runner = SshAliasRunner(popen_factory=auth_factory, max_retries=2, retry_delay_sec=0.5)
+        res_auth = auth_runner.run_server(
+            ServerTarget(alias="web1", sudo_password="pw"),
+            on_output=lambda _s: None,
+            on_stage=lambda _s: None,
+            cancel_event=threading.Event(),
+        )
+        self.assertFalse(res_auth.success)
+        self.assertEqual(auth_calls, 1)
+
+        # Must NOT retry once __STAGE__:UPGRADE has started
+        upgrade_calls = 0
+
+        def post_upgrade_factory(*_a, **_kw):
+            nonlocal upgrade_calls
+            upgrade_calls += 1
+            return FakePopenProcess(
+                lines=[
+                    b"__STAGE__:UPDATE\n",
+                    b"__UPDATES_COUNT__:1\n",
+                    b"__STAGE__:UPGRADE\n",
+                    b"Connection reset by peer\n",
+                ],
+                exit_code=255,
+            )
+
+        upg_runner = SshAliasRunner(popen_factory=post_upgrade_factory, max_retries=2, retry_delay_sec=0.5)
+        res_upg = upg_runner.run_server(
+            ServerTarget(alias="web1", sudo_password="pw"),
+            on_output=lambda _s: None,
+            on_stage=lambda _s: None,
+            cancel_event=threading.Event(),
+        )
+        self.assertFalse(res_upg.success)
+        self.assertEqual(upgrade_calls, 1)
+
+    def test_services_inspect_logs_and_restart(self) -> None:
+        procs = [
+            FakePopenProcess(
+                lines=[
+                    b"__SVC__:nginx|active|running\n",
+                    b"__SVC__:postgresql|inactive|dead\n",
+                    b"__FAILED_UNIT__:postgresql.service|failed|failed\n",
+                ],
+                exit_code=0,
+            ),
+            FakePopenProcess(lines=[b"Dec 05 22:00:00 web1 nginx[1]: started\n"], exit_code=0),
+            FakePopenProcess(lines=[b"active\n"], exit_code=0),
+        ]
+        runner = SshAliasRunner(popen_factory=lambda *_a, **_kw: procs.pop(0))
+        target = ServerTarget(alias="web1", sudo_password="secret-pw")
+
+        snap = runner.inspect_services(target, threading.Event())
+        self.assertTrue(snap.success)
+        self.assertEqual([s.name for s in snap.services], ["nginx", "postgresql"])
+        self.assertEqual(snap.failed_units, ["postgresql.service"])
+
+        ok_logs, logs_text = runner.fetch_service_logs(target, "nginx", threading.Event(), lines=50)
+        self.assertTrue(ok_logs)
+        self.assertIn("nginx[1]: started", logs_text)
+
+        ok_restart, msg_restart = runner.restart_service(target, "nginx", threading.Event())
+        self.assertTrue(ok_restart)
+        self.assertIn("restarted successfully", msg_restart)
+
+        ok_bad, msg_bad = runner.restart_service(target, "nginx; rm -rf /", threading.Event())
+        self.assertFalse(ok_bad)
+        self.assertIn("Invalid service name", msg_bad)
+
 
 class TestBatchRunner(unittest.TestCase):
     def test_canary_and_stop_on_error_batch(self) -> None:
@@ -811,6 +920,23 @@ class TestBatchRunner(unittest.TestCase):
         self.assertEqual(s0.load_avg, "0.15 0.20 0.18")
         self.assertFalse(s1.success)
         self.assertIn("timed out", s1.error_message)
+
+        proc_tls = FakePopenProcess(
+            lines=[
+                b"__HEALTH_OS__:Ubuntu 24.04\n",
+                b"__HEALTH_DISK_PCT__:30\n",
+                b"__HEALTH_MEM_PCT__:40\n",
+            ],
+            exit_code=0,
+        )
+        tls_snaps = run_health_sweep(
+            targets=[ServerTarget(alias="web-tls", tls_endpoints=["site.example.com"])],
+            runner=SshAliasRunner(popen_factory=lambda *_a, **_kw: proc_tls),
+            workers=1,
+            ssl_checker_fn=lambda ep: SslCertResult(endpoint=ep, success=True, days_remaining=9),
+        )
+        self.assertEqual(tls_snaps[0].ssl_min_days, 9)
+        self.assertEqual(tls_snaps[0].ssl_summary, "9d (site.example.com)")
 
 
 if __name__ == "__main__":

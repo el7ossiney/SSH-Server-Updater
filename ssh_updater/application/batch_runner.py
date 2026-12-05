@@ -15,6 +15,11 @@ from ssh_updater.domain.models import (
 )
 from ssh_updater.infrastructure.db_store import DatabaseStore
 from ssh_updater.infrastructure.ssh_runner import SshAliasRunner, scrub_secret
+from ssh_updater.infrastructure.ssl_checker import (
+    SslCertResult,
+    check_tls_endpoint,
+    summarize_ssl_results,
+)
 
 
 def _now_str() -> str:
@@ -110,6 +115,7 @@ def run_batch(
                 reboot_required=result.reboot_required,
                 reboot_packages=list(result.reboot_packages),
                 packages=list(result.packages),
+                distro=result.distro or target.distro,
                 error_message=scrub_secret(result.error_message, target.sudo_password),
                 output_log=scrub_secret("".join(server_lines), target.sudo_password),
             )
@@ -319,6 +325,7 @@ def run_health_sweep(
     workers: int,
     cancel_event: threading.Event | None = None,
     on_server_done: Callable[[ServerHealthSnapshot], None] | None = None,
+    ssl_checker_fn: Callable[[str], SslCertResult] = check_tls_endpoint,
 ) -> list[ServerHealthSnapshot]:
     """Collect ServerHealthSnapshot in parallel across target servers."""
     if not targets:
@@ -333,6 +340,15 @@ def run_health_sweep(
         if cancel_ev.is_set():
             return
         snap = runner.collect_health_snapshot(target=target, cancel_event=cancel_ev)
+        if target.tls_endpoints and not cancel_ev.is_set():
+            tls_results = [ssl_checker_fn(ep) for ep in target.tls_endpoints]
+            tls_days, tls_summary = summarize_ssl_results(tls_results)
+            if tls_summary:
+                if snap.ssl_min_days is None or (tls_days is not None and tls_days < snap.ssl_min_days):
+                    snap.ssl_min_days = tls_days
+                    snap.ssl_summary = tls_summary
+                elif not snap.ssl_summary:
+                    snap.ssl_summary = tls_summary
         with lock:
             snapshots.append(snap)
         if on_server_done is not None:

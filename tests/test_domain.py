@@ -17,8 +17,34 @@ from ssh_updater.domain.distros import (
     list_distro_labels,
     parse_exclude_packages,
 )
+from ssh_updater.domain.health import (
+    classify_health_snapshot,
+    is_health_alert,
+    snapshot_alert_reasons,
+)
+from ssh_updater.domain.models import ServerHealthSnapshot
+from ssh_updater.domain.package_diff import (
+    build_rollback_hint,
+    format_package_diffs,
+    parse_package_line,
+)
+from ssh_updater.domain.services import (
+    build_service_logs_script,
+    build_service_restart_script,
+    build_services_inspect_script,
+    parse_services_output,
+    validate_service_name,
+)
+from ssh_updater.domain.ssh_config import (
+    SshRuntimeSettings,
+    load_ssh_runtime_settings,
+    save_ssh_runtime_settings,
+    validate_ssh_runtime_settings,
+)
+from ssh_updater.infrastructure.db_store import DatabaseStore
 from ssh_updater.infrastructure.env_loader import load_targets, normalize_alias_key, parse_env_file
 from ssh_updater.infrastructure.ssh_config_parser import parse_ssh_config_hosts
+from ssh_updater.infrastructure.ssh_parsers import is_transient_network_error
 
 
 class TestEnvLoader(unittest.TestCase):
@@ -220,6 +246,162 @@ class TestDistrosDomain(unittest.TestCase):
 
         arch = build_update_script("arch", exclude_packages=excludes)
         self.assertIn("--ignore postgresql,docker.io", arch)
+
+    def test_ssh_runtime_settings_validation_db_roundtrip_and_transient_errors(self) -> None:
+        norm = validate_ssh_runtime_settings(
+            SshRuntimeSettings(connect_timeout=25, max_retries=2, retry_delay_sec=1.5, server_alive_interval=45)
+        )
+        self.assertEqual(norm.connect_timeout, 25)
+        self.assertEqual(norm.max_retries, 2)
+
+        for bad in (
+            SshRuntimeSettings(connect_timeout=2),
+            SshRuntimeSettings(connect_timeout=90),
+            SshRuntimeSettings(max_retries=-1),
+            SshRuntimeSettings(max_retries=5),
+            SshRuntimeSettings(retry_delay_sec=0.1),
+            SshRuntimeSettings(server_alive_interval=300),
+        ):
+            with self.assertRaises(ValueError):
+                validate_ssh_runtime_settings(bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseStore(Path(tmp) / "ssh_cfg.db")
+            defaults = load_ssh_runtime_settings(db)
+            self.assertEqual(defaults.connect_timeout, 15)
+            self.assertEqual(defaults.max_retries, 1)
+            save_ssh_runtime_settings(db, norm)
+            loaded = load_ssh_runtime_settings(db)
+            self.assertEqual(loaded, norm)
+
+        self.assertTrue(is_transient_network_error("ssh: connect to host x: Connection timed out", 255))
+        self.assertTrue(is_transient_network_error("", 255))
+        self.assertFalse(is_transient_network_error("Permission denied (publickey).", 255))
+        self.assertFalse(is_transient_network_error("sudo: 1 incorrect password attempt", 1))
+        self.assertFalse(is_transient_network_error("Host key verification failed.", 255))
+
+    def test_health_classification_and_alert_reasons(self) -> None:
+        healthy = ServerHealthSnapshot(alias="web1", success=True, disk_used_pct=45, mem_used_pct=60)
+        self.assertEqual(classify_health_snapshot(healthy), ("Healthy", "healthy"))
+        self.assertFalse(is_health_alert(healthy))
+        self.assertEqual(snapshot_alert_reasons(healthy), [])
+
+        warn = ServerHealthSnapshot(alias="web2", success=True, disk_used_pct=88, mem_used_pct=50)
+        self.assertEqual(classify_health_snapshot(warn), ("Warning", "warning"))
+        self.assertTrue(is_health_alert(warn))
+        self.assertEqual(snapshot_alert_reasons(warn), ["Disk 88%"])
+
+        crit = ServerHealthSnapshot(alias="db1", success=True, disk_used_pct=70, mem_used_pct=96)
+        self.assertEqual(classify_health_snapshot(crit), ("Critical", "critical"))
+        self.assertTrue(is_health_alert(crit))
+        self.assertEqual(snapshot_alert_reasons(crit), ["RAM 96%"])
+
+        offline = ServerHealthSnapshot(alias="db2", success=False, error_message="Connection timed out")
+        self.assertEqual(classify_health_snapshot(offline), ("Offline", "offline"))
+        self.assertTrue(is_health_alert(offline))
+        self.assertIn("Offline", snapshot_alert_reasons(offline)[0])
+
+    def test_services_validation_scripts_and_parser(self) -> None:
+        self.assertEqual(validate_service_name("nginx"), "nginx")
+        self.assertEqual(validate_service_name("redis-server@1.service"), "redis-server@1.service")
+        for bad in ("", "nginx; reboot", "../etc", "foo bar", "-bad", "svc`id`"):
+            with self.assertRaises(ValueError):
+                validate_service_name(bad)
+
+        inspect_script = build_services_inspect_script(("nginx", "docker"))
+        self.assertNotIn("'", inspect_script)
+        self.assertNotIn("\n", inspect_script)
+        self.assertIn("systemctl show", inspect_script)
+
+        self.assertIn("journalctl -u nginx -n 50", build_service_logs_script("nginx", 50))
+        self.assertIn("systemctl restart docker", build_service_restart_script("docker"))
+
+        snap = parse_services_output(
+            "web1",
+            "\n".join(
+                [
+                    "__SVC__:nginx|active|running",
+                    "__SVC__:docker|failed|failed",
+                    "__FAILED_UNIT__:docker.service|failed|failed",
+                ]
+            ),
+            exit_code=0,
+        )
+        self.assertTrue(snap.success)
+        self.assertTrue(snap.systemd_available)
+        self.assertEqual(len(snap.services), 2)
+        self.assertTrue(snap.services[1].is_failed)
+        self.assertEqual(snap.failed_units, ["docker.service"])
+
+        alpine_snap = parse_services_output("alpine1", "__NO_SYSTEMD__\n", exit_code=0)
+        self.assertTrue(alpine_snap.success)
+        self.assertFalse(alpine_snap.systemd_available)
+        self.assertEqual(alpine_snap.services, [])
+
+        ssl_warn = ServerHealthSnapshot(
+            alias="ssl1", success=True, disk_used_pct=20, mem_used_pct=30, ssl_min_days=10, ssl_summary="10d (a.com)"
+        )
+        self.assertEqual(classify_health_snapshot(ssl_warn), ("Warning", "warning"))
+        self.assertIn("SSL expires in 10d", snapshot_alert_reasons(ssl_warn))
+
+        ssl_crit = ServerHealthSnapshot(
+            alias="ssl2", success=True, disk_used_pct=20, mem_used_pct=30, ssl_min_days=2, ssl_summary="2d (b.com)"
+        )
+        self.assertEqual(classify_health_snapshot(ssl_crit), ("Critical", "critical"))
+
+    def test_package_diff_parsing_and_rollback_hints(self) -> None:
+        apt = parse_package_line("Inst curl [8.0.1-1] (8.5.0-2 Ubuntu:24.04/noble [amd64])", "debian_ubuntu")
+        self.assertIsNotNone(apt)
+        assert apt is not None
+        self.assertEqual(apt.format_line(), "curl: 8.0.1-1 -> 8.5.0-2")
+
+        dnf_enriched = parse_package_line("nginx.x86_64 1.24.0-1.el9 -> 1.26.0-1.el9 appstream", "rhel_fedora")
+        assert dnf_enriched is not None
+        self.assertEqual(dnf_enriched.format_line(), "nginx: 1.24.0-1.el9 -> 1.26.0-1.el9")
+
+        dnf_legacy = parse_package_line("nginx.x86_64 1.26.0-1.el9 appstream", "rhel_fedora")
+        assert dnf_legacy is not None
+        self.assertEqual(dnf_legacy.format_line(), "nginx -> 1.26.0-1.el9")
+
+        arch = parse_package_line("openssl 3.3.1-1 -> 3.4.0-1", "arch")
+        assert arch is not None
+        self.assertEqual(arch.format_line(), "openssl: 3.3.1-1 -> 3.4.0-1")
+
+        suse = parse_package_line("v | repo-oss | git | 2.43.0 | 2.44.0 | x86_64", "opensuse")
+        assert suse is not None
+        self.assertEqual(suse.format_line(), "git: 2.43.0 -> 2.44.0")
+
+        alpine = parse_package_line("musl-1.2.4-r2 < 1.2.5-r0", "alpine")
+        assert alpine is not None
+        self.assertEqual(alpine.format_line(), "musl: 1.2.4-r2 -> 1.2.5-r0")
+
+        norm = parse_package_line("curl: 8.0.1-1 -> 8.5.0-2")
+        assert norm is not None
+        self.assertEqual(norm.old_version, "8.0.1-1")
+
+        formatted = format_package_diffs(
+            ["Inst curl [8.0.1-1] (8.5.0-2 Ubuntu)", "unparseable raw line"],
+            "debian_ubuntu",
+        )
+        self.assertEqual(formatted, ["curl: 8.0.1-1 -> 8.5.0-2", "unparseable raw line"])
+
+        deb_hint = build_rollback_hint("debian_ubuntu", ["Inst curl [8.0.1-1] (8.5.0-2 Ubuntu)"])
+        self.assertIn("apt-get install -y --allow-downgrades curl=8.0.1-1", deb_hint)
+
+        rhel_hint = build_rollback_hint("rhel_fedora", ["nginx.x86_64 1.24.0-1.el9 -> 1.26.0-1.el9 appstream"])
+        self.assertIn("dnf history undo last -y", rhel_hint)
+        self.assertIn("dnf downgrade -y nginx-1.24.0-1.el9", rhel_hint)
+
+        arch_hint = build_rollback_hint("arch", ["openssl 3.3.1-1 -> 3.4.0-1"])
+        self.assertIn("pacman -U /var/cache/pacman/pkg/openssl-3.3.1-1-*.pkg.tar.*", arch_hint)
+
+        suse_hint = build_rollback_hint("opensuse", ["v | repo | git | 2.43.0 | 2.44.0 | x86_64"])
+        self.assertIn("zypper install --oldpackage -y git=2.43.0", suse_hint)
+
+        apk_hint = build_rollback_hint("alpine", ["musl-1.2.4-r2 < 1.2.5-r0"])
+        self.assertIn("apk add musl=1.2.4-r2", apk_hint)
+
+        self.assertEqual(build_rollback_hint("", []), "")
 
 
 if __name__ == "__main__":
